@@ -165,14 +165,45 @@ class P14R4EntryInstrumentedTest {
         } finally { scenario.close(); credentials.clear(provider); server.close() }
     }
 
+    @Test fun nativeDrawerReadsRemoteFreeHistoryWithoutCreatingAnEntryOrConversation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture(withRemoteHistory = true)
+        val credentials = P14RuntimeCredentialStore(context)
+        val provider = "r4-remote-history-synthetic"
+        credentials.save(provider, server.url, "synthetic-device")
+        credentials.markActive(provider, server.url)
+        val scenario = ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java))
+        try {
+            waitText("合成记录")
+            compose.onNodeWithText("≡ 会话").performClick()
+            waitText("P14 同步历史")
+            compose.onNodeWithText("自由").performClick()
+            waitText("来自另一台设备的自由对话")
+            compose.onNodeWithText("来自另一台设备的自由对话").performClick()
+            waitText("异设备合成回复")
+            compose.onNodeWithText("自由对话 · 同步历史").assertIsDisplayed()
+            compose.onNodeWithText("异设备合成回复").assertIsDisplayed()
+            assertTrue(server.remoteHistoryReads.any { it == "/v1/conversations/free-remote/messages" })
+            assertTrue(server.remoteHistoryWrites.isEmpty())
+            assertTrue(server.conversationCreates.isEmpty())
+            compose.onNodeWithText("关闭").performClick()
+            androidx.test.espresso.Espresso.pressBackUnconditionally()
+        } finally { scenario.close(); credentials.clear(provider); server.close() }
+    }
+
     private fun waitText(text: String) = compose.waitUntil(30_000) {
         compose.onAllNodesWithText(text).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
     }
-    private class Fixture(private val r4Failure: Int? = null) : AutoCloseable {
+    private class Fixture(
+        private val r4Failure: Int? = null,
+        private val withRemoteHistory: Boolean = false,
+    ) : AutoCloseable {
         private val socket = ServerSocket(0, 20, java.net.InetAddress.getByName("127.0.0.1"))
         val url = "http://127.0.0.1:${socket.localPort}/v1"
         val requests = CopyOnWriteArrayList<JsonObject>()
         val conversationCreates = CopyOnWriteArrayList<JsonObject>()
+        val remoteHistoryReads = CopyOnWriteArrayList<String>()
+        val remoteHistoryWrites = CopyOnWriteArrayList<String>()
         @Volatile var conflict = false
         @Volatile var body = "合成正文"
         @Volatile private var title = "合成记录"
@@ -186,6 +217,22 @@ class P14R4EntryInstrumentedTest {
             put("tags", JsonArray(emptyList())); put("subtasks", JsonArray(emptyList())); put("attachments", JsonArray(emptyList()))
         }.toString()
         @Synchronized private fun response(method: String, path: String, payload: String): Pair<Int, String> {
+            val route = path.substringBefore('?')
+            if (route == "/v1/conversations/free-remote/messages") {
+                if (method != "GET") {
+                    remoteHistoryWrites.add(route)
+                    return 405 to "{}"
+                }
+                remoteHistoryReads.add(route)
+                if (!withRemoteHistory) return 404 to "{}"
+                return 200 to """{"conversation_id":"free-remote","entry_id":null,"items":[{"message_id":"remote-assistant","conversation_id":"free-remote","role":"assistant","body_text":"异设备合成回复","tombstone":false,"attachments":[]}],"has_more":false,"next_offset":1}"""
+            }
+            if (method == "GET" && route == "/v1/conversations") {
+                if (withRemoteHistory && path.contains("folder=free")) {
+                    return 200 to """{"items":[{"conversation_id":"free-remote","entry_id":null,"folder":"free","title":"来自另一台设备的自由对话","pinned":false,"archived":false,"message_count":1,"updated_at":"2026-12-12T04:00:00.123456Z"}]}"""
+                }
+                return 200 to """{"items":[]}"""
+            }
             if (method == "POST" && path == "/v1/conversations") {
                 val create = Json.parseToJsonElement(payload).jsonObject
                 conversationCreates.add(create)
