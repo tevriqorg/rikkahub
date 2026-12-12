@@ -12,6 +12,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.remote.p14.*
@@ -25,13 +27,19 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
     val scope = rememberCoroutineScope()
     val store = remember(connection) { P14R4EntryStore.open(context, connection) }
     val api = remember(connection) { P14R4EntryApi(OkHttpClient(), connection.baseUrl, connection.bearerToken) }
-    var rows by remember(connection) { mutableStateOf(store.entries()) }
+    var rows by remember(connection) { mutableStateOf(emptyList<P14R4LocalEntry>()) }
+    val writer = remember(connection) { P14R4EditWriter.forConnection(connection) }
+    var unsavedId by rememberSaveable { mutableStateOf<String?>(null) }
+    var unsavedTitle by rememberSaveable { mutableStateOf("") }
+    var unsavedBody by rememberSaveable { mutableStateOf("") }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var tag by rememberSaveable { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     suspend fun sync() {
         try {
+            writer.awaitPersisted()
+            withContext(Dispatchers.IO) {
             store.flush(api::patch)
             var offset = 0
             do {
@@ -40,14 +48,17 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
                 offset += page.items.size
             } while (page.hasMore && page.items.isNotEmpty())
             selected?.let { store.ingest(api.entry(it)) }
+            }
             status = null
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { status = "暂时无法同步，本机修改已保留" }
-        rows = store.entries()
+        rows = withContext(Dispatchers.IO) { runCatching { store.entries() }.getOrDefault(rows) }
     }
     // The existing WorkManager path also drains the same durable queue after process restart.
     LaunchedEffect(connection) { while (true) { sync(); delay(5_000) } }
-    val item = rows.firstOrNull { it.server.id == selected }
+    val item = rows.firstOrNull { it.server.id == selected }?.let {
+        if (unsavedId == it.server.id) it.copy(draftTitle = unsavedTitle, draftBody = unsavedBody) else it
+    }
     LaunchedEffect(selected, item?.draftTitle, item?.draftBody) {
         if (item?.dirty == true && !item.conflict) {
             delay(600)
@@ -55,16 +66,31 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
             sync()
         }
     }
-    fun leave() {
-        P14RemoteWork.enqueue(context)
-        selected = null
+    fun navigate(action: () -> Unit) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                if (unsavedId != null) {
+                    val id = unsavedId!!; val title = unsavedTitle; val body = unsavedBody
+                    writer.submit { store.edit(id, title, body) }.await()
+                    unsavedId = null
+                }
+                writer.awaitPersisted()
+                P14RemoteWork.enqueue(context)
+                action()
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { status = "本机写入失败，草稿仍保留在页面，请重试后退出" }
+            finally { busy = false }
+        }
     }
-    BackHandler { if (selected != null) leave() else onBack() }
+    fun leave() { navigate { selected = null } }
+    BackHandler { if (selected != null) leave() else navigate(onBack) }
     Column(Modifier.fillMaxSize().imePadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (item == null) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("收集箱", style = MaterialTheme.typography.headlineSmall)
-                TextButton(onClick = onLocalRecords) { Text("本机记录与草稿") }
+                TextButton(onClick = { navigate(onLocalRecords) }) { Text("本机记录与草稿") }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = { tag = null }) { Text("全部") }
@@ -82,37 +108,48 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
                 }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                TextButton(onClick = onCapture) { Text("添加记录") }
-                TextButton(onClick = onAi) { Text("AI") }
+                TextButton(onClick = { navigate(onCapture) }) { Text("添加记录") }
+                TextButton(onClick = { navigate(onAi) }) { Text("AI") }
             }
         } else {
             TextButton(onClick = { leave() }) { Text("返回收集箱") }
             fun edit(title: String, body: String) {
-                try {
-                    store.edit(item.server.id, title, body)
-                    rows = store.entries()
-                    P14RemoteWork.enqueue(context)
-                } catch (_: Exception) { status = "本机写入失败，请保留页面内容并重试" }
+                unsavedId = item.server.id; unsavedTitle = title; unsavedBody = body
+                rows = rows.map { if (it.server.id == item.server.id) it.copy(draftTitle = title, draftBody = body) else it }
+                val completion = writer.submit { store.edit(item.server.id, title, body) }
+                scope.launch {
+                    try {
+                        completion.await()
+                        if (unsavedId == item.server.id && unsavedTitle == title && unsavedBody == body) unsavedId = null
+                        P14RemoteWork.enqueue(context)
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { status = "本机写入失败，请保留页面内容并重试" }
+                }
             }
-            OutlinedTextField(value = item.draftTitle, onValueChange = { edit(it, item.draftBody) }, label = { Text("标题") }, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = item.draftBody, onValueChange = { edit(item.draftTitle, it) }, label = { Text("正文") }, modifier = Modifier.fillMaxWidth().weight(1f))
+            OutlinedTextField(enabled = !busy, value = item.draftTitle, onValueChange = { edit(it, item.draftBody) }, label = { Text("标题") }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(enabled = !busy, value = item.draftBody, onValueChange = { edit(item.draftTitle, it) }, label = { Text("正文") }, modifier = Modifier.fillMaxWidth().weight(1f))
             if (item.conflict) Text("其他设备已修改此记录。本机草稿已保留，未覆盖云端。", color = MaterialTheme.colorScheme.error)
             Button(enabled = !busy && !item.conflict, onClick = {
                 busy = true
                 scope.launch {
                     try {
-                        store.flush(api::patch)
-                        val current = store.entries().first { it.server.id == item.server.id }
+                        writer.awaitPersisted()
+                        check(unsavedId == null) { "Draft is not durable" }
+                        val current = withContext(Dispatchers.IO) {
+                            store.flush(api::patch)
+                            store.entries().first { it.server.id == item.server.id }
+                        }
                         check(!current.dirty && current.pending == null && !current.conflict)
                         val id = current.server.conversationId ?: api.bindConversation(current.server.id, UUID.randomUUID().toString())
                         P14RemoteWork.enqueue(context)
                         onChat(id)
                     } catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { status = "暂时无法打开对话，草稿已保留" }
-                    finally { busy = false; rows = store.entries() }
+                    finally { busy = false; rows = withContext(Dispatchers.IO) { store.entries() } }
                 }
             }, modifier = Modifier.fillMaxWidth()) { Text(if (item.server.conversationId == null) "开始和 AI 聊" else "继续和 AI 聊") }
         }
+        if (unsavedId != null) Text("正在保存本机草稿…")
         status?.let { Text(it) }
         TextButton(onClick = { scope.launch { sync() } }) { Text("重试同步") }
     }

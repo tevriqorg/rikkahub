@@ -50,10 +50,49 @@ class P14R4EntryInstrumentedTest {
             assertTrue(server.requests.all { it["client_operation_id"]!!.jsonPrimitive.content.isNotBlank() })
         } finally { scenario.close(); credentials.clear(provider); server.close() }
     }
+    @Test fun pairedOldServiceAndAuthOrTemporaryFailuresKeepExistingInbox() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        for (code in listOf(405, 401, 403, 503)) {
+            val server = Fixture(r4Failure = code)
+            val credentials = P14RuntimeCredentialStore(context)
+            val provider = "r4-legacy-$code"
+            credentials.save(provider, server.url, "synthetic-device")
+            credentials.markActive(provider, server.url)
+            val scenario = ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java))
+            try {
+                compose.waitUntil(15_000) {
+                    compose.onAllNodesWithTag("p14-inbox-add").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                }
+                compose.onNodeWithTag("p14-inbox-add").assertIsDisplayed()
+                compose.onNodeWithText("本机记录与草稿").assertDoesNotExist()
+            } finally { scenario.close(); credentials.clear(provider); server.close() }
+        }
+    }
+    @Test fun confirmedProfileKeepsItsCachedR4EntryWhenOffline() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture()
+        val provider = "r4-offline-synthetic"
+        val credentials = P14RuntimeCredentialStore(context)
+        credentials.save(provider, server.url, "synthetic-device")
+        credentials.markActive(provider, server.url)
+        val connection = requireNotNull(credentials.activeConnection())
+        kotlinx.coroutines.runBlocking {
+            val api = me.rerere.rikkahub.data.remote.p14.P14R4EntryApi(okhttp3.OkHttpClient(), server.url, "synthetic-device")
+            assertTrue(me.rerere.rikkahub.data.remote.p14.P14R4CapabilityGate.open(context, connection).resolve { api.probe() })
+            me.rerere.rikkahub.data.remote.p14.P14R4EntryStore.open(context, connection).ingest(api.entry("synthetic-unbound"))
+        }
+        server.close()
+        val scenario = ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java))
+        try {
+            waitText("合成记录")
+            compose.onNodeWithText("合成记录").performClick()
+            compose.onNodeWithText("开始和 AI 聊").assertIsDisplayed()
+        } finally { scenario.close(); credentials.clear(provider) }
+    }
     private fun waitText(text: String) = compose.waitUntil(30_000) {
         compose.onAllNodesWithText(text).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
     }
-    private class Fixture : AutoCloseable {
+    private class Fixture(private val r4Failure: Int? = null) : AutoCloseable {
         private val socket = ServerSocket(0, 20, java.net.InetAddress.getByName("127.0.0.1"))
         val url = "http://127.0.0.1:${socket.localPort}/v1"
         val requests = CopyOnWriteArrayList<JsonObject>()
@@ -66,9 +105,12 @@ class P14R4EntryInstrumentedTest {
         private fun entry() = buildJsonObject {
             put("entry_id", "synthetic-unbound"); put("title", title); put("body_text", body)
             put("updated_at", version); put("conversation_id", JsonNull)
+            put("completed", false); put("pinned", false); put("archived", false); put("trashed", false)
+            put("tags", JsonArray(emptyList())); put("subtasks", JsonArray(emptyList())); put("attachments", JsonArray(emptyList()))
         }.toString()
         @Synchronized private fun response(method: String, path: String, payload: String): Pair<Int, String> {
-            if (method == "GET" && path.substringBefore('?') == "/v1/entries") return 200 to """{"items":[${entry()}],"has_more":false}"""
+            if (method == "GET" && path.substringBefore('?') == "/v1/entries" && r4Failure != null) return r4Failure to "{}"
+            if (method == "GET" && path.substringBefore('?') == "/v1/entries") return 200 to """{"items":[${entry()}],"has_more":false,"offset":0,"total":1,"limit":${if (path.contains("limit=1&") || path.endsWith("limit=1")) 1 else 100}}"""
             if (method == "GET" && path == "/v1/entries/synthetic-unbound") return 200 to entry()
             if (method == "PATCH" && path == "/v1/entries/synthetic-unbound") {
                 val patch = Json.parseToJsonElement(payload).jsonObject

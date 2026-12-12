@@ -17,7 +17,13 @@ The selected starting point is Android PR #13 at
 
 ## Product entry point and persistence
 
-`P14EntryActivity` opens `P14R4Inbox` when a paired device connection exists.
+`P14EntryActivity` keeps the existing inbox for an unknown endpoint. A paired
+connection alone is insufficient: an authenticated, structurally complete R4
+GET /entries response must provide positive evidence before `P14R4Inbox` opens.
+The evidence cache is scoped to endpoint, provider and credential fingerprint.
+401/403, temporary failure and offline do not grant support; previously confirmed
+profiles retain their offline cache. Explicit 404/405/410 or invalid transport/schema
+revokes capability. HTTPS remains mandatory outside loopback.
 It reads R4 Entries directly, including Entries without a conversation. Tapping a
 row opens title/body editing without creating or requiring a Message.
 
@@ -28,8 +34,19 @@ written before send; retries preserve operation ID, payload and timestamp.
 An acknowledgement advances the base timestamp while preserving newer edits.
 A 409 keeps the local draft and pending operation, stops automatic retries and
 never sends a forced overwrite. Other failures leave the queue retryable.
-`P14ProductRepository.syncAndFlushActive` drains this queue through the existing
-WorkManager path; the foreground detail debounces delivery and queues on exit.
+`P14ProductRepository.syncAndFlushActive` first completes existing replay/outbox
+work, then attempts R4 delivery only for previously confirmed profiles. Optional
+R4 failure cannot block/fail that completed legacy work; coroutine cancellation
+still propagates.
+
+All list-file reads and writes in the new UI run on IO. Keystrokes update local
+Compose/saveable state and submit FIFO process-owned IO writes. The write queue
+survives composition disposal. Navigation disables editing and waits for the last
+write acknowledgement; failure retains the visible/saveable text and blocks exit.
+The UI does not claim durability while `正在保存本机草稿…` is displayed. Abrupt
+process death before an IO acknowledgement remains an unverified acceptance gap;
+acknowledged edits can be recovered from the atomic file. No claim of full
+force-kill acceptance is made.
 
 Existing Room tables, pairing credentials, capture drafts, package identity and
 signing remain unchanged. The inbox's `本机记录与草稿` link reaches the existing
@@ -37,9 +54,9 @@ local workspace so legacy material remains reachable while offline.
 
 ## Validation and limits
 
-Added six JVM tests covering transport/timestamp identity, TLS, persisted restart
+Added JVM regression tests for capability detection, old endpoint/auth/offline behavior, legacy-work failure isolation, FIFO IO and failure barriers, in addition to the original tests covering transport/timestamp identity, TLS, persisted restart
 retry, conflict freeze, concurrent editing during request and storage failure.
-Added an Android instrumentation test launching the actual P14EntryActivity with
+Added Android instrumentation tests for paired old/auth/failing endpoints and a previously confirmed offline profile, in addition to the test launching the actual P14EntryActivity with
 a synthetic loopback HTTP fixture. It exercises unbound Entry reading, editing,
 a 409 and Activity recreation. This fixture contains no private server code and
 never calls an AI. Activity recreation alone is not a force-kill acceptance test.
@@ -51,7 +68,7 @@ No workflow uses the new slice as release/signing authority.
 CI is blocked: dispatching the existing P14 Debug APK workflow on the feature
 branch returns HTTP 422, `Actions has been disabled for this repository`.
 The new workflow is not discoverable for dispatch before GitHub registers it.
-No Android compile or JVM/emulator pass is claimed. The historical governance
+Cloud verification is being attempted under the user’s explicit exception for this development candidate; no formal CI pass is claimed. The historical governance
 check also fails on baseline ancestor 2fcf4d8cb095, which lacks a P14-Row trailer;
 new slice commits carry trailers and baseline history is preserved.
 

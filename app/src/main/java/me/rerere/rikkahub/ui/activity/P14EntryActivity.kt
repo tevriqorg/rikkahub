@@ -456,7 +456,18 @@ private fun P14EntryScreen(
         }
         if (conversationId == null) {
             val r4Connection = remember { P14RuntimeCredentialStore(context).activeConnection() }
-            if (r4Connection != null) {
+            var r4Supported by remember(r4Connection) { mutableStateOf(false) }
+            LaunchedEffect(r4Connection) {
+                r4Supported = withContext(Dispatchers.IO) {
+                    r4Connection?.let { connection ->
+                        val gate = P14R4CapabilityGate.open(context, connection)
+                        gate.resolve {
+                            P14R4EntryApi(OkHttpClient.Builder().callTimeout(3, java.util.concurrent.TimeUnit.SECONDS).build(), connection.baseUrl, connection.bearerToken).probe()
+                        }
+                    } ?: false
+                }
+            }
+            if (r4Connection != null && r4Supported) {
                 P14R4Inbox(
                     connection = r4Connection,
                     onCapture = { captureOpen = true },

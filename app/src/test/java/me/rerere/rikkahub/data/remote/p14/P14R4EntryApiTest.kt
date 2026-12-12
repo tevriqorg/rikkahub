@@ -27,4 +27,21 @@ class P14R4EntryApiTest {
     @Test fun bearerRequiresTlsOutsideLoopback() {
         assertTrue(runCatching { P14R4EntryApi(OkHttpClient(), "http://p14.example/v1", "synthetic") }.exceptionOrNull() is IllegalArgumentException)
     }
+    @Test fun incompleteLegacyDirectoryIsNotR4Evidence() = runTest {
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("synthetic")
+                .body("""{"items":[],"has_more":false}""".toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        assertTrue(runCatching { P14R4EntryApi(http, "https://p14.example/v1", "synthetic").probe() }.isFailure)
+    }
+    @Test fun authenticatedCompleteDirectoryProvidesPositiveEvidence() = runTest {
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            assertEquals("Bearer synthetic", chain.request().header("Authorization"))
+            assertEquals("1", chain.request().url.queryParameter("limit"))
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("synthetic")
+                .body("""{"items":[],"has_more":false,"total":0,"offset":0,"limit":1}""".toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        P14R4EntryApi(http, "https://p14.example/v1", "synthetic").probe()
+    }
+
 }

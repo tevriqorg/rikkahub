@@ -5,7 +5,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -60,6 +60,21 @@ internal class P14R4EntryApi(http: OkHttpClient, baseUrl: String, private val de
             addPathSegment("conversations")
         }.build()
         return json.decodeFromString<ConversationResponse>(call(url.toString(), json.encodeToString(ConversationRequest(operationId, entryId)), "POST")).id
+    }
+    /** Authenticated R4-only directory shape, not an arbitrary successful HTTP response. */
+    suspend fun probe() {
+        val raw = call(route().addQueryParameter("offset", "0").addQueryParameter("limit", "1").build().toString())
+        val page = json.parseToJsonElement(raw).jsonObject
+        require(page["total"]?.jsonPrimitive?.intOrNull != null)
+        require(page["offset"]?.jsonPrimitive?.intOrNull == 0)
+        require(page["limit"]?.jsonPrimitive?.intOrNull == 1)
+        require(page["has_more"]?.jsonPrimitive?.booleanOrNull != null)
+        val items = page["items"] as? JsonArray ?: throw IllegalArgumentException("Missing R4 directory")
+        items.forEach { rawEntry ->
+            val entry = rawEntry.jsonObject
+            require(listOf("entry_id", "title", "body_text", "updated_at", "completed", "pinned", "archived", "trashed", "tags", "subtasks", "attachments").all { it in entry })
+            json.decodeFromJsonElement<P14R4Entry>(rawEntry)
+        }
     }
     suspend fun listEntries(offset: Int = 0): P14R4EntryPage = json.decodeFromString(call(
         route().addQueryParameter("offset", offset.toString()).addQueryParameter("limit", "100").build().toString()))
