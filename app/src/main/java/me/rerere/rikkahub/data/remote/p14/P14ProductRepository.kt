@@ -368,8 +368,14 @@ internal class P14ProductRepository(
         P14AcceptedMutation(localEntryId, ids.conversationId, message.id.toString(), operationId)
     }
 
-    /** Validate an authoritative ID before creating any local native projection. No remote writes. */
     suspend fun adoptR4Conversation(
+        serverId: String,
+        settings: me.rerere.rikkahub.data.datastore.Settings,
+        native: me.rerere.rikkahub.data.repository.ConversationRepository,
+    ): Uuid = adoptionMutex.withLock { adoptR4ConversationUnlocked(serverId, settings, native) }
+
+    /** Validate an authoritative ID before creating any local native projection. No remote writes. */
+    private suspend fun adoptR4ConversationUnlocked(
         serverId: String,
         settings: me.rerere.rikkahub.data.datastore.Settings,
         native: me.rerere.rikkahub.data.repository.ConversationRepository,
@@ -406,6 +412,14 @@ internal class P14ProductRepository(
         } while (page.hasMore)
         // The device history endpoint explicitly requests newest first.
         messages.reverse()
+        messages.forEach { message ->
+            dao.message(message.id)?.let { existing ->
+                check(existing.conversationId == serverId) { "Message identity belongs to another conversation" }
+                check(existing.deliveryState == "SYNCED" || existing.bodyText == message.body) {
+                    "Pending local message differs from server identity"
+                }
+            }
+        }
         val resumeScope = "${connection.providerId}\u0000${connection.baseUrl.trimEnd('/')}"
         check(appContext.getSharedPreferences("p14-native-resume", Context.MODE_PRIVATE).edit()
             .putString(localId.toString(), resumeScope).commit()) { "Resume binding was not persisted" }
@@ -1224,6 +1238,7 @@ internal class P14ProductRepository(
         private const val SYNC_SCOPE = "account"
         private const val MAX_DOWNLOAD_BYTES=512L*1024*1024
         private val syncMutex=Mutex()
+        private val adoptionMutex=Mutex()
         private val directoryMutex=Mutex()
         private val mediaDownloadMutex=Mutex()
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
