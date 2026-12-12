@@ -68,6 +68,24 @@ internal data class P14R4EntryPatch(
 ) {
     init { require(operationId.isNotBlank() && expectedUpdatedAt.isNotBlank()) }
 }
+@Serializable
+internal data class P14R4TagUpdate(
+    @SerialName("client_operation_id") val operationId: String,
+    @SerialName("expected_updated_at") val expectedUpdatedAt: String,
+    val tags: List<String>,
+)
+
+internal fun p14R4ManualTags(input: String): List<String> = input.lineSequence()
+    .map { it.trim().trimStart('#').trim() }
+    .filter { it.isNotBlank() }
+    .distinct()
+    .toList().also { tags ->
+        require(tags.size <= 32 && tags.all { it.codePointCount(0, it.length) <= 64 })
+    }.sorted()
+
+internal val P14R4Entry.manualTagNames: List<String>
+    get() = tags.filter { it.source == "manual" }.map { it.name }.distinct().sorted()
+
 internal class P14R4HttpFailure(val status: Int) : IOException("P14 request failed: HTTP $status")
 
 /** Device-only transport; timestamps stay opaque, with their original precision. */
@@ -154,6 +172,10 @@ internal class P14R4EntryApi(http: OkHttpClient, baseUrl: String, private val de
     suspend fun entry(id: String): P14R4Entry = json.decodeFromString(call(route(id).build().toString()))
     suspend fun patch(id: String, patch: P14R4EntryPatch): P14R4Entry = json.decodeFromString(
         call(route(id).build().toString(), json.encodeToString(patch)))
+    // This method is intentionally not retried with PUT. Older servers may ignore the guard there.
+    suspend fun patchTags(id: String, update: P14R4TagUpdate): P14R4Entry = json.decodeFromString(
+        call(route(id).addPathSegment("tags").build().toString(), json.encodeToString(update), "PATCH"),
+    )
     private fun mediaRoute(vararg segments: String) = root.newBuilder().apply {
         if (root.pathSegments.lastOrNull() != "v1") addPathSegment("v1")
         segments.forEach { require(it.isNotBlank() && it != "." && it != ".."); addPathSegment(it) }

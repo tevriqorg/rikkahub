@@ -102,6 +102,55 @@ class P14R4EntryStoreTest {
         }
         assertFalse(store.entries().single().dirty)
     }
+    @Test fun tagsKeepOriginalIdAndVersionDuringOfflineRetryAndConflict() = runTest {
+        val disk = Disk()
+        val base = entry().copy(tags = listOf(P14R4Tag("AI", "ai"), P14R4Tag("旧", "manual")))
+        val store = disk.open()
+        store.ingest(base)
+        store.update(base.id) { it.copy(manualTags = listOf("本机")) }
+        var requested: P14R4TagUpdate? = null
+        try {
+            store.flushTags { _, change -> requested = change; throw IOException("offline") }
+        } catch (_: IOException) { }
+        val restarted = disk.open()
+        restarted.ingest(base.copy(updatedAt = "2026-12-12T04:00:01.123456Z"))
+        restarted.flushTags { _, retry ->
+            assertEquals(requested, retry)
+            assertEquals(version, retry.expectedUpdatedAt)
+            throw P14R4HttpFailure(409)
+        }
+        val result = disk.open().entries().single()
+        assertTrue(result.conflict)
+        assertEquals(listOf("本机"), result.manualTags)
+        assertEquals(listOf(P14R4Tag("AI", "ai"), P14R4Tag("本机", "manual")), result.effectiveTags)
+        assertFalse(disk.open().hasRetryableDelivery())
+    }
+
+    @Test fun olderEndpointRetainsTagDraftButDoesNotPreventBodyEdits() = runTest {
+        val disk = Disk()
+        val row = entry()
+        val store = disk.open()
+        store.ingest(row)
+        store.update(row.id) { it.copy(manualTags = listOf("手动")) }
+        store.flushTags { _, _ -> throw P14R4HttpFailure(405) }
+        assertTrue(store.entries().single().tagGuardUnavailable)
+        assertFalse(store.hasRetryableDelivery())
+        store.edit(row.id, row.title, "编辑正文")
+        store.flush { _, patch ->
+            row.copy(body = patch.body, updatedAt = "2026-12-12T04:00:01.123456Z")
+        }
+        val result = disk.open().entries().single()
+        assertFalse(result.entryDirty)
+        assertTrue(result.tagsDirty)
+        assertEquals(listOf("手动"), result.manualTags)
+        assertNull(result.pendingTags)
+    }
+
+    @Test fun normalizationSupportsHashPrefixInternalSpaceAndUnicodeCodePoints() {
+        assertEquals(listOf("a B", "旧"), p14R4ManualTags("## 旧\n# a B\n 旧 "))
+        assertEquals(1, p14R4ManualTags("😃".repeat(64)).size)
+        assertTrue(runCatching { p14R4ManualTags("😃".repeat(65)) }.isFailure)
+    }
     @Test fun diskFailureNeverPretendsToAcceptAnEdit() {
         val store = P14R4EntryStore({ null }, { throw IOException("disk full") })
         assertTrue(runCatching { store.ingest(entry()) }.exceptionOrNull() is IOException)

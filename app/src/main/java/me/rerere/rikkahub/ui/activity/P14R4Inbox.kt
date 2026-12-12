@@ -59,6 +59,8 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
     var listMenu by remember { mutableStateOf(false) }
     var entryMenu by remember { mutableStateOf(false) }
     var subtaskDialog by rememberSaveable { mutableStateOf(false) }
+    var tagDialog by rememberSaveable { mutableStateOf(false) }
+    var manualTagText by rememberSaveable { mutableStateOf("") }
     var newSubtask by rememberSaveable { mutableStateOf("") }
     var status by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -66,6 +68,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
         try {
             writer.awaitPersisted()
             withContext(Dispatchers.IO) {
+            store.flushTags(api::patchTags)
             store.flush(api::patch)
             mediaStore.flush(api, store::ingest)
             if (store.needsDirectory()) {
@@ -158,7 +161,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
             finally { busy = false }
         }
     }
-    fun leave() { navigate { selected = null; subtaskDialog = false; newSubtask = "" } }
+    fun leave() { navigate { selected = null; subtaskDialog = false; tagDialog = false; newSubtask = "" } }
     fun importMedia(uri: Uri, kind: String, duration: Long?, owner: String) {
         importsPending++
         val completion = writer.submit {
@@ -288,7 +291,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
                         DropdownMenuItem(text = { Text(name) }, onClick = { bucket = key; tag = null; listMenu = false })
                     }
                     if (tag != null) DropdownMenuItem(text = { Text("清除标签筛选") }, onClick = { tag = null; listMenu = false })
-                    visibleRows.flatMap { it.server.tags }.map { it.name }.distinct().sorted().forEach { name ->
+                    visibleRows.flatMap { it.effectiveTags }.map { it.name }.distinct().sorted().forEach { name ->
                         DropdownMenuItem(text = { Text("#$name") }, onClick = { tag = name; listMenu = false })
                     }
                 }
@@ -299,11 +302,11 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
                         TextButton(onClick = { selected = pending.id }) { Text(pending.title + " · 待同步") }
                     }
                 }
-                items(visibleRows.filter { row -> tag == null || row.server.tags.any { it.name == tag } }.sortedByDescending { it.pinned }, key = { it.server.id }) { row ->
+                items(visibleRows.filter { row -> tag == null || row.effectiveTags.any { it.name == tag } }.sortedByDescending { it.pinned }, key = { it.server.id }) { row ->
                     Column(Modifier.fillMaxWidth().clickable { selected = row.server.id }.padding(vertical = 12.dp)) {
                         Text((if (row.completed) "✓ " else "") + row.draftTitle, style = MaterialTheme.typography.titleMedium)
                         Text(row.draftBody.take(120), maxLines = 2)
-                        Text(row.server.tags.joinToString(" ") { "#${it.name}" }, style = MaterialTheme.typography.labelSmall)
+                        Text(row.effectiveTags.joinToString(" ") { "#${it.name}" }, style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -332,6 +335,15 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
                             DropdownMenuItem(text = { Text(if (item.archived) "取消归档" else "归档") }, onClick = {
                                 entryMenu = false; updateEntry(item.server.id) { it.copy(archived = !item.archived) }
                             })
+                            DropdownMenuItem(text = { Text("编辑标签") }, onClick = {
+                                entryMenu = false
+                                if (item.manualTags.any { '\n' in it || '\r' in it }) {
+                                    status = "已有跨行标签，本机没有改动"
+                                } else {
+                                    manualTagText = item.manualTags.joinToString("\n")
+                                    tagDialog = true
+                                }
+                            })
                             DropdownMenuItem(text = { Text("子任务（${item.subtasks.count { it.done }}/${item.subtasks.size}）") }, onClick = {
                                 entryMenu = false; subtaskDialog = true
                             })
@@ -341,6 +353,36 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
                         }
                     }
                 }
+            }
+            if (tagDialog && !item.trashed) {
+                val manual = runCatching { p14R4ManualTags(manualTagText) }.getOrNull()
+                AlertDialog(
+                    onDismissRequest = { if (!busy) tagDialog = false },
+                    title = { Text("编辑标签") },
+                    text = {
+                        Column {
+                            val ai = item.server.tags.filter { it.source == "ai" }
+                            if (ai.isNotEmpty()) Text("AI 标签：" + ai.joinToString(" ") { "#${it.name}" })
+                            OutlinedTextField(
+                                value = manualTagText,
+                                onValueChange = { manualTagText = it.take(8192) },
+                                label = { Text("手动标签，每行一个") },
+                                maxLines = 5,
+                                isError = manual == null,
+                            )
+                            if (manual == null) Text("最多 32 个标签，每个最多 64 个字符")
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(enabled = !busy && !item.conflict && manual != null, onClick = {
+                            val tags = manual ?: return@TextButton
+                            updateEntry(item.server.id, onPersisted = { tagDialog = false }) {
+                                it.copy(manualTags = tags, tagGuardUnavailable = false)
+                            }
+                        }) { Text("应用") }
+                    },
+                    dismissButton = { TextButton(enabled = !busy, onClick = { tagDialog = false }) { Text("取消") } },
+                )
             }
             if (subtaskDialog && !item.trashed) AlertDialog(
                 onDismissRequest = { subtaskDialog = false },
@@ -391,6 +433,8 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
             OutlinedTextField(enabled = !busy && !item.trashed, value = item.draftTitle, onValueChange = { edit(it, item.draftBody) }, label = { Text("标题") }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(enabled = !busy && !item.trashed, value = item.draftBody, onValueChange = { edit(item.draftTitle, it) }, label = { Text("正文") }, modifier = Modifier.fillMaxWidth().weight(1f))
             P14R4MediaSection(owner = item.server.id, state = mediaState, remote = item.server.attachments, enabled = !busy && mediaState != null, compact = keyboardVisible, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia)
+            if (item.effectiveTags.isNotEmpty()) Text(item.effectiveTags.joinToString(" ") { "#${it.name}" })
+            if (item.tagGuardUnavailable && item.tagsDirty) Text("服务器暂不支持安全保存标签；本机修改已保留")
             if (item.conflict) Text("其他设备已修改此记录。本机草稿已保留，未覆盖云端。", color = MaterialTheme.colorScheme.error)
             if (!keyboardVisible) Button(enabled = !busy && !item.conflict && !item.trashed, onClick = {
                 busy = true
@@ -399,10 +443,11 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
                         writer.awaitPersisted()
                         check(unsavedId == null) { "Draft is not durable" }
                         val current = withContext(Dispatchers.IO) {
+                            store.flushTags(api::patchTags)
                             store.flush(api::patch)
                             store.entries().first { it.server.id == item.server.id }
                         }
-                        check(!current.dirty && current.pending == null && !current.conflict)
+                        check(!current.entryDirty && current.pending == null && !current.conflict)
                         val id = current.server.conversationId ?: api.bindConversation(current.server.id, UUID.randomUUID().toString())
                         P14RemoteWork.enqueue(context)
                         onChat(id)

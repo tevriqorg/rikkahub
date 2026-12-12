@@ -26,8 +26,15 @@ internal data class P14R4LocalEntry(
     val archived: Boolean = server.archived,
     val trashed: Boolean = server.trashed,
     val subtasks: List<P14R4Subtask> = server.subtasks,
+    val manualTags: List<String> = server.manualTagNames,
+    val pendingTags: P14R4TagUpdate? = null,
+    val tagGuardUnavailable: Boolean = false,
 ) {
-    val dirty: Boolean get() = draftTitle != server.title || draftBody != server.body ||
+    val tagsDirty: Boolean get() = manualTags != server.manualTagNames
+    val effectiveTags: List<P14R4Tag> get() =
+        server.tags.filter { it.source == "ai" && it.name !in manualTags } + manualTags.map { P14R4Tag(it, "manual") }
+    val dirty: Boolean get() = entryDirty || tagsDirty
+    val entryDirty: Boolean get() = draftTitle != server.title || draftBody != server.body ||
         completed != server.completed || pinned != server.pinned || archived != server.archived ||
         trashed != server.trashed || subtasks != server.subtasks
 }
@@ -54,13 +61,16 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
         val current = load()
         if (!current.directoryLoaded) write(json.encodeToString(current.copy(directoryLoaded = true)))
     }
-    fun hasRetryableDelivery(): Boolean = entries().any { !it.conflict && (it.dirty || it.pending != null) }
+    fun hasRetryableDelivery(): Boolean = entries().any {
+        !it.conflict && (it.entryDirty || it.pending != null ||
+            (!it.tagGuardUnavailable && (it.tagsDirty || it.pendingTags != null)))
+    }
     private fun change(block: (List<P14R4LocalEntry>) -> List<P14R4LocalEntry>) = synchronized(diskLock) {
         val current = load()
         write(json.encodeToString(current.copy(rows = block(current.rows))))
     }
     private fun canReplace(current: P14R4LocalEntry): Boolean =
-        !current.dirty && current.pending == null && !current.conflict
+        !current.dirty && current.pending == null && current.pendingTags == null && !current.conflict
 
     private fun older(first: String, second: String): Boolean =
         runCatching { Instant.parse(first).isBefore(Instant.parse(second)) }.getOrDefault(false)
@@ -98,9 +108,9 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
     }
     /** Pending payload is written before I/O and stays immutable until acknowledged. */
     suspend fun flush(send: suspend (String, P14R4EntryPatch) -> P14R4Entry) = networkLock.withLock {
-        for (id in entries().filter { !it.conflict && (it.dirty || it.pending != null) }.map { it.server.id }) {
+        for (id in entries().filter { !it.conflict && it.pendingTags == null && (it.entryDirty || it.pending != null) }.map { it.server.id }) {
             change { rows -> rows.map {
-                if (it.server.id == id && it.pending == null && !it.conflict && it.dirty)
+                if (it.server.id == id && it.pending == null && it.pendingTags == null && !it.conflict && it.entryDirty)
                     it.copy(pending = P14R4EntryPatch(
                         UUID.randomUUID().toString(), it.server.updatedAt, it.draftTitle, it.draftBody,
                         completed = it.completed.takeIf { value -> value != it.server.completed },
@@ -126,6 +136,7 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
                         archived = acknowledge(current.archived, request.archived ?: item.server.archived, response.archived),
                         trashed = acknowledge(current.trashed, request.trashed ?: item.server.trashed, response.trashed),
                         subtasks = acknowledge(current.subtasks, request.subtasks ?: item.server.subtasks, response.subtasks),
+                        manualTags = acknowledge(current.manualTags, item.server.manualTagNames, response.manualTagNames),
                     )
                 } }
             } catch (cancelled: CancellationException) { throw cancelled }
@@ -135,6 +146,49 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
             }
         }
     }
+    /** Tag commands have their own fail-closed endpoint and share the Entry write lock. */
+    suspend fun flushTags(send: suspend (String, P14R4TagUpdate) -> P14R4Entry) = networkLock.withLock {
+        val candidates = entries().filter {
+            !it.conflict && !it.tagGuardUnavailable && it.pending == null && (it.tagsDirty || it.pendingTags != null)
+        }.map { it.server.id }
+        for (id in candidates) {
+            update(id) { row ->
+                if (row.pendingTags == null && row.pending == null && row.tagsDirty && !row.tagGuardUnavailable) {
+                    row.copy(pendingTags = P14R4TagUpdate(UUID.randomUUID().toString(), row.server.updatedAt, row.manualTags))
+                } else row
+            }
+            val item = entries().firstOrNull { it.server.id == id } ?: continue
+            val request = item.pendingTags ?: continue
+            try {
+                val response = send(id, request)
+                require(response.id == id) { "Unexpected Entry identity" }
+                change { rows -> rows.map { current ->
+                    if (current.server.id != id) current else current.copy(
+                        server = response,
+                        pendingTags = null,
+                        tagGuardUnavailable = false,
+                        manualTags = acknowledge(current.manualTags, request.tags, response.manualTagNames),
+                        draftTitle = acknowledge(current.draftTitle, item.server.title, response.title),
+                        draftBody = acknowledge(current.draftBody, item.server.body, response.body),
+                        completed = acknowledge(current.completed, item.server.completed, response.completed),
+                        pinned = acknowledge(current.pinned, item.server.pinned, response.pinned),
+                        archived = acknowledge(current.archived, item.server.archived, response.archived),
+                        trashed = acknowledge(current.trashed, item.server.trashed, response.trashed),
+                        subtasks = acknowledge(current.subtasks, item.server.subtasks, response.subtasks),
+                    )
+                } }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: P14R4HttpFailure) {
+                when (failure.status) {
+                    409 -> update(id) { it.copy(conflict = true) }
+                    // A failed method was not accepted; park the draft, allowing other edits to sync.
+                    405, 501 -> update(id) { it.copy(pendingTags = null, tagGuardUnavailable = true) }
+                    else -> throw failure
+                }
+            }
+        }
+    }
+
     private fun <T> acknowledge(current: T, sent: T, response: T): T = if (current == sent) response else current
 
     companion object {

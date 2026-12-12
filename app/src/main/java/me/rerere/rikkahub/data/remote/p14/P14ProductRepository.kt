@@ -422,6 +422,7 @@ internal class P14ProductRepository(
             if (P14R4CapabilityGate.open(appContext, connection).confirmed()) {
                 val api = P14R4EntryApi(http, connection.baseUrl, connection.bearerToken)
                 val entryStore = P14R4EntryStore.open(appContext, connection)
+                entryStore.flushTags(api::patchTags)
                 entryStore.flush(api::patch)
                 P14R4MediaStore.open(appContext, connection).flush(api, entryStore::ingest)
             }

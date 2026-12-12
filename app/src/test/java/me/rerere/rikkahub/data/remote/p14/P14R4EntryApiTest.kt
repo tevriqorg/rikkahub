@@ -24,6 +24,25 @@ class P14R4EntryApiTest {
         assertTrue(Buffer().also { captured!!.body!!.writeTo(it) }.readUtf8().contains("2026-12-12T04:00:00.123456Z"))
         assertNull(entry.conversationId)
     }
+    @Test fun guardedTagsUsePatchOnlyAndNeverFallBackToLegacyPut() = runTest {
+        val calls = mutableListOf<Request>()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            calls.add(chain.request())
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(405).message("synthetic")
+                .body("{}".toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        val timestamp = "2026-12-12T04:00:00.123456Z"
+        val api = P14R4EntryApi(http, "https://p14.example/tenant/v1/", "synthetic")
+        val thrown = runCatching { api.patchTags("e/1", P14R4TagUpdate("tag-op", timestamp, emptyList())) }.exceptionOrNull()
+        assertEquals(405, (thrown as P14R4HttpFailure).status)
+        val request = calls.single()
+        assertEquals("PATCH", request.method)
+        assertEquals("/tenant/v1/entries/e%2F1/tags", request.url.encodedPath)
+        val body = Buffer().also { request.body!!.writeTo(it) }.readUtf8()
+        assertTrue(body.contains(timestamp))
+        assertTrue(body.contains("tag-op"))
+        assertTrue(body.contains("\"tags\":[]"))
+    }
     @Test fun bearerRequiresTlsOutsideLoopback() {
         assertTrue(runCatching { P14R4EntryApi(OkHttpClient(), "http://p14.example/v1", "synthetic") }.exceptionOrNull() is IllegalArgumentException)
     }
