@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
@@ -87,7 +88,9 @@ fun ColumnScope.ConversationList(
     onRegenerateTitle: (Conversation) -> Unit = {},
     onPin: (Conversation) -> Unit = {},
     onMoveToAssistant: (Conversation) -> Unit = {},
-    onMoveToFolder: (Conversation) -> Unit = {}
+    onMoveToFolder: (Conversation) -> Unit = {},
+    leadingCount: Int = 0,
+    leadingRows: LazyListScope.() -> Unit = {},
 ) {
     var hasScrolledToCurrent by remember(current.id) { mutableStateOf(false) }
 
@@ -97,9 +100,10 @@ fun ColumnScope.ConversationList(
             (it as? ConversationListItem.Item)?.conversation?.id == current.id
         }
         if (currentIndex >= 0) {
-            val isVisible = listState.layoutInfo.visibleItemsInfo.any { it.index == currentIndex }
+            val listIndex = currentIndex + leadingCount
+            val isVisible = listState.layoutInfo.visibleItemsInfo.any { it.index == listIndex }
             if (!isVisible) {
-                listState.scrollToItem(currentIndex)
+                listState.scrollToItem(listIndex)
             }
             hasScrolledToCurrent = true
         }
@@ -110,7 +114,8 @@ fun ColumnScope.ConversationList(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (conversations.itemCount == 0) {
+        leadingRows()
+        if (conversations.itemCount == 0 && leadingCount == 0) {
             item {
                 Surface(
                     modifier = Modifier

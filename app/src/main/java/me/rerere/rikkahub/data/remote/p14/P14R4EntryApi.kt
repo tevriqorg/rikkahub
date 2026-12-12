@@ -138,6 +138,19 @@ internal class P14R4EntryApi(http: OkHttpClient, baseUrl: String, private val de
         )
         awaitClose { socket.cancel() }
     }
+    suspend fun conversationDirectory(folder: String): List<P14R4ConversationSummary> {
+        require(folder == "entry" || folder == "free")
+        return json.decodeFromString<P14R4ConversationPage>(call(
+            mediaRoute("conversations").addQueryParameter("folder", folder)
+                .addQueryParameter("limit", P14R4ConversationDirectory.DIRECTORY_LIMIT.toString()).build().toString(),
+        )).items
+    }
+
+    suspend fun conversationHistory(id: String, offset: Int): P14R4HistoryPage = json.decodeFromString(call(
+        mediaRoute("conversations", id, "messages").addQueryParameter("offset", offset.toString())
+            .addQueryParameter("limit", "50").addQueryParameter("order", "desc").build().toString(),
+    ))
+
     suspend fun entry(id: String): P14R4Entry = json.decodeFromString(call(route(id).build().toString()))
     suspend fun patch(id: String, patch: P14R4EntryPatch): P14R4Entry = json.decodeFromString(
         call(route(id).build().toString(), json.encodeToString(patch)))

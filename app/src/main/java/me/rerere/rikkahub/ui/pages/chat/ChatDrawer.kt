@@ -51,7 +51,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.compose.collectAsLazyPagingItems
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -84,6 +87,13 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.data.remote.p14.P14R4CapabilityGate
+import me.rerere.rikkahub.data.remote.p14.P14R4ConversationDirectory
+import me.rerere.rikkahub.data.remote.p14.P14R4ConversationSummary
+import me.rerere.rikkahub.data.remote.p14.P14R4DrawerDirectory
+import me.rerere.rikkahub.data.remote.p14.P14R4EntryApi
+import me.rerere.rikkahub.data.remote.p14.P14RuntimeCredentialStore
+import okhttp3.OkHttpClient
 import me.rerere.rikkahub.ui.components.ai.AssistantPicker
 import me.rerere.rikkahub.ui.components.ui.BackupReminderCard
 import me.rerere.rikkahub.ui.components.ui.Greeting
@@ -126,6 +136,38 @@ fun ChatDrawerContent(
     val p14Workspace = me.rerere.rikkahub.ui.activity.rememberP14R4Workspace()
     val p14Scope by drawerVm.p14Scope.collectAsStateWithLifecycle()
     LaunchedEffect(p14Workspace) { if (!p14Workspace) drawerVm.setP14Scope("all") }
+    val loadP14Directory = p14Workspace && (workspaceDrawer?.isOpen != false)
+    val p14DirectoryHttp = remember { OkHttpClient() }
+    var remoteDirectory by remember(p14Scope, loadP14Directory) { mutableStateOf<P14R4DrawerDirectory?>(null) }
+    var remoteReader by remember(p14Scope, loadP14Directory) { mutableStateOf<P14R4ConversationDirectory?>(null) }
+    var remoteError by remember(p14Scope, loadP14Directory) { mutableStateOf(false) }
+    var remoteRetry by remember { mutableStateOf(0) }
+    var remoteExpanded by remember(p14Scope, loadP14Directory) { mutableStateOf(false) }
+    var remoteSelection by remember(p14Scope, loadP14Directory) { mutableStateOf<P14R4ConversationSummary?>(null) }
+    LaunchedEffect(loadP14Directory, p14Scope, remoteRetry, settings) {
+        if (!loadP14Directory) return@LaunchedEffect
+        remoteReader = null
+        remoteDirectory = null
+        remoteSelection = null
+        remoteError = false
+        try {
+            val reader = withContext(Dispatchers.IO) {
+                val connection = P14RuntimeCredentialStore(context).activeConnection() ?: return@withContext null
+                if (!P14R4CapabilityGate.open(context, connection).confirmed()) return@withContext null
+                val api = P14R4EntryApi(p14DirectoryHttp, connection.baseUrl, connection.bearerToken)
+                P14R4ConversationDirectory(api::conversationDirectory, api::conversationHistory)
+            } ?: return@LaunchedEffect
+            val loaded = reader.directory(p14Scope)
+            remoteDirectory = loaded
+            remoteReader = reader
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { remoteError = true }
+    }
+    val selectedHistory = remoteSelection
+    val historyReader = remoteReader
+    if (selectedHistory != null && historyReader != null) {
+        P14R4SyncedHistoryDialog(selectedHistory, historyReader) { remoteSelection = null }
+    }
     val folders by drawerVm.folders.collectAsStateWithLifecycle()
     val selectedFolderId by drawerVm.selectedFolderId.collectAsStateWithLifecycle()
     val memoryDreaming by drawerVm.memoryDreaming.collectAsStateWithLifecycle()
@@ -240,8 +282,40 @@ fun ChatDrawerContent(
                     }) { Text((if (p14Scope == id) "✓ " else "") + label) }
                 }
             }
+            val remoteRows = remoteDirectory?.conversations.orEmpty()
+            val leadingRemote = if (remoteExpanded) remoteRows else remoteRows.take(4)
+            val remoteToggle = remoteRows.size > 4 || remoteDirectory?.possiblyTruncated == true
+            val leadingCount = if (remoteError) 1 else if (remoteRows.isEmpty()) 0
+                else 1 + leadingRemote.size + (if (remoteToggle) 1 else 0)
             ConversationList(
                 current = current,
+                leadingCount = leadingCount,
+                leadingRows = {
+                    if (remoteError) {
+                        item("p14-remote-retry") {
+                            TextButton(onClick = { remoteRetry++ }) { Text("P14 历史暂不可用，重试") }
+                        }
+                    } else if (remoteRows.isNotEmpty()) {
+                        item("p14-remote-header") {
+                            Text("P14 同步历史", modifier = Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelLarge)
+                        }
+                        items(leadingRemote, key = { "p14-remote:${it.id}" }) { summary ->
+                            TextButton(onClick = { remoteSelection = summary }, modifier = Modifier.fillMaxWidth()) {
+                                Text(summary.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (remoteToggle) item("p14-remote-toggle") {
+                            Column {
+                                if (remoteRows.size > 4) TextButton(onClick = { remoteExpanded = !remoteExpanded }) {
+                                    Text(if (remoteExpanded) "收起同步历史" else "展开同步历史")
+                                }
+                                if (remoteDirectory?.possiblyTruncated == true) {
+                                    Text("服务器可能还有更早记录", modifier = Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                },
                 conversations = conversations,
                 conversationJobs = conversationJobs.keys,
                 listState = conversationListState,
