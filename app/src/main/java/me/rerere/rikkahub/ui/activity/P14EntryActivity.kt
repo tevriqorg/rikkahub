@@ -462,6 +462,7 @@ private fun P14EntryScreen(
                     onCapture = { captureOpen = true },
                     onChat = { conversationId = it; input = ""; chatActive = true },
                     onAi = { P14WorkspaceNavigation.openAi(context) },
+                    onLocalRecords = { legacyWorkbench = true },
                     onBack = onBack,
                 )
                 return

@@ -20,7 +20,7 @@ import java.util.UUID
 
 /** R4 vertical slice at the existing P14 inbox entry point; old Capture and native chat remain shared. */
 @Composable
-internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit, onChat: (String) -> Unit, onAi: () -> Unit, onBack: () -> Unit) {
+internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit, onChat: (String) -> Unit, onAi: () -> Unit, onLocalRecords: () -> Unit, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val store = remember(connection) { P14R4EntryStore.open(context, connection) }
@@ -62,7 +62,10 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
     BackHandler { if (selected != null) leave() else onBack() }
     Column(Modifier.fillMaxSize().imePadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (item == null) {
-            Text("收集箱", style = MaterialTheme.typography.headlineSmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("收集箱", style = MaterialTheme.typography.headlineSmall)
+                TextButton(onClick = onLocalRecords) { Text("本机记录与草稿") }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = { tag = null }) { Text("全部") }
                 rows.flatMap { it.server.tags }.distinctBy { it.name }.take(4).forEach { label ->
