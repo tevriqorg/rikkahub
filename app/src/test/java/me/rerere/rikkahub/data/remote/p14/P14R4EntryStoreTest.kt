@@ -62,6 +62,46 @@ class P14R4EntryStoreTest {
         }
         assertFalse(store.entries().single().dirty)
     }
+    @Test fun archivedStateAndSubtasksSurviveOfflineRestartAndConflict() = runTest {
+        val disk = Disk()
+        val first = disk.open()
+        val fixture = entry()
+        val child = P14R4Subtask("synthetic-subtask", "复查", done = true)
+        first.ingest(fixture)
+        first.update(fixture.id) { it.copy(completed = true, archived = true, subtasks = listOf(child)) }
+
+        var saved: P14R4EntryPatch? = null
+        try {
+            first.flush { _, request -> saved = request; throw IOException("offline") }
+        } catch (_: IOException) { }
+        val resumed = disk.open()
+        resumed.flush { _, request ->
+            assertEquals(saved, request)
+            assertEquals(version, request.expectedUpdatedAt)
+            assertEquals(true, request.completed)
+            assertEquals(true, request.archived)
+            assertEquals(listOf(child), request.subtasks)
+            assertNull(request.trashed)
+            throw P14R4HttpFailure(409)
+        }
+        val draft = disk.open().entries().single()
+        assertTrue(draft.conflict)
+        assertTrue(draft.archived)
+        assertEquals(listOf(child), draft.subtasks)
+        assertFalse(draft.server.archived)
+    }
+    @Test fun explicitFalseAndEmptySubtasksAreNotTreatedAsNoChange() = runTest {
+        val store = Disk().open()
+        val fixture = entry().copy(trashed = true, subtasks = listOf(P14R4Subtask("sub", "复查")))
+        store.ingest(fixture)
+        store.update(fixture.id) { it.copy(trashed = false, subtasks = emptyList()) }
+        store.flush { _, request ->
+            assertEquals(false, request.trashed)
+            assertEquals(emptyList<P14R4Subtask>(), request.subtasks)
+            fixture.copy(trashed = false, subtasks = emptyList(), updatedAt = "new-version")
+        }
+        assertFalse(store.entries().single().dirty)
+    }
     @Test fun diskFailureNeverPretendsToAcceptAnEdit() {
         val store = P14R4EntryStore({ null }, { throw IOException("disk full") })
         assertTrue(runCatching { store.ingest(entry()) }.exceptionOrNull() is IOException)

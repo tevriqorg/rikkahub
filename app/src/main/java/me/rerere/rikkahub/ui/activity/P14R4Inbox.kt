@@ -49,6 +49,11 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
     var unsavedBody by rememberSaveable { mutableStateOf("") }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var tag by rememberSaveable { mutableStateOf<String?>(null) }
+    var bucket by rememberSaveable { mutableStateOf("inbox") }
+    var listMenu by remember { mutableStateOf(false) }
+    var entryMenu by remember { mutableStateOf(false) }
+    var subtaskDialog by rememberSaveable { mutableStateOf(false) }
+    var newSubtask by rememberSaveable { mutableStateOf("") }
     var status by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     suspend fun sync() {
@@ -59,7 +64,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
             mediaStore.flush(api, store::ingest)
             var offset = 0
             do {
-                val page = api.listEntries(offset)
+                val page = api.listEntries(offset, allStates = true)
                 page.items.forEach(store::ingest)
                 offset += page.items.size
             } while (page.hasMore && page.items.isNotEmpty())
@@ -107,7 +112,23 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
             finally { busy = false }
         }
     }
-    fun leave() { navigate { selected = null } }
+    fun updateEntry(id: String, onPersisted: () -> Unit = {}, transform: (P14R4LocalEntry) -> P14R4LocalEntry) {
+        if (busy) return
+        busy = true
+        val write = writer.submit { store.update(id, transform) }
+        scope.launch {
+            try {
+                write.await()
+                onPersisted()
+                rows = withContext(Dispatchers.IO) { store.entries() }
+                P14RemoteWork.enqueue(context)
+                sync()
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { status = "未能保存本机修改，请重试" }
+            finally { busy = false }
+        }
+    }
+    fun leave() { navigate { selected = null; subtaskDialog = false; newSubtask = "" } }
     fun importMedia(uri: Uri, kind: String, duration: Long?, owner: String) {
         importsPending++
         val completion = writer.submit {
@@ -217,19 +238,40 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
                 Text("收集箱", style = MaterialTheme.typography.headlineSmall)
                 TextButton(onClick = { navigate(onLocalRecords) }) { Text("本机记录与草稿") }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = { tag = null }) { Text("全部") }
-                rows.flatMap { it.server.tags }.distinctBy { it.name }.take(4).forEach { label ->
-                    TextButton(onClick = { tag = label.name }) { Text("#${label.name}") }
+            val visibleRows = rows.filter { row ->
+                when (bucket) {
+                    "trash" -> row.trashed
+                    "archive" -> row.archived && !row.trashed
+                    else -> !row.archived && !row.trashed
+                }
+            }
+            Box {
+                TextButton(onClick = { listMenu = true }) {
+                    Text(tag?.let { "#$it" } ?: when (bucket) {
+                        "trash" -> "回收站"
+                        "archive" -> "已归档"
+                        else -> "标签与归档"
+                    })
+                }
+                DropdownMenu(expanded = listMenu, onDismissRequest = { listMenu = false }) {
+                    listOf("inbox" to "收集箱", "archive" to "已归档", "trash" to "回收站").forEach { (key, name) ->
+                        DropdownMenuItem(text = { Text(name) }, onClick = { bucket = key; tag = null; listMenu = false })
+                    }
+                    if (tag != null) DropdownMenuItem(text = { Text("清除标签筛选") }, onClick = { tag = null; listMenu = false })
+                    visibleRows.flatMap { it.server.tags }.map { it.name }.distinct().sorted().forEach { name ->
+                        DropdownMenuItem(text = { Text("#$name") }, onClick = { tag = name; listMenu = false })
+                    }
                 }
             }
             LazyColumn(Modifier.weight(1f)) {
-                items(mediaState?.creates.orEmpty(), key = { "pending-${it.id}" }) { pending ->
-                    TextButton(onClick = { selected = pending.id }) { Text(pending.title + " · 待同步") }
+                if (bucket == "inbox" && tag == null) {
+                    items(mediaState?.creates.orEmpty(), key = { "pending-${it.id}" }) { pending ->
+                        TextButton(onClick = { selected = pending.id }) { Text(pending.title + " · 待同步") }
+                    }
                 }
-                items(rows.filter { row -> tag == null || row.server.tags.any { it.name == tag } }, key = { it.server.id }) { row ->
+                items(visibleRows.filter { row -> tag == null || row.server.tags.any { it.name == tag } }.sortedByDescending { it.pinned }, key = { it.server.id }) { row ->
                     Column(Modifier.fillMaxWidth().clickable { selected = row.server.id }.padding(vertical = 12.dp)) {
-                        Text(row.draftTitle, style = MaterialTheme.typography.titleMedium)
+                        Text((if (row.completed) "✓ " else "") + row.draftTitle, style = MaterialTheme.typography.titleMedium)
                         Text(row.draftBody.take(120), maxLines = 2)
                         Text(row.server.tags.joinToString(" ") { "#${it.name}" }, style = MaterialTheme.typography.labelSmall)
                     }
@@ -241,7 +283,68 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
             }
             P14WorkspaceTabs(aiSelected = false, onInbox = {}, onAi = { navigate(onAi) })
         } else {
-            TextButton(onClick = { leave() }) { Text("返回收集箱") }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                TextButton(onClick = { leave() }) { Text("返回收集箱") }
+                Box {
+                    TextButton(enabled = !busy && !item.conflict, onClick = { entryMenu = true }) { Text("更多") }
+                    DropdownMenu(expanded = entryMenu, onDismissRequest = { entryMenu = false }) {
+                        if (item.trashed) {
+                            DropdownMenuItem(text = { Text("恢复记录") }, onClick = {
+                                entryMenu = false; updateEntry(item.server.id) { it.copy(trashed = false) }
+                            })
+                        } else {
+                            DropdownMenuItem(text = { Text(if (item.completed) "取消完成" else "标记完成") }, onClick = {
+                                entryMenu = false; updateEntry(item.server.id) { it.copy(completed = !item.completed) }
+                            })
+                            DropdownMenuItem(text = { Text(if (item.pinned) "取消置顶" else "置顶") }, onClick = {
+                                entryMenu = false; updateEntry(item.server.id) { it.copy(pinned = !item.pinned) }
+                            })
+                            DropdownMenuItem(text = { Text(if (item.archived) "取消归档" else "归档") }, onClick = {
+                                entryMenu = false; updateEntry(item.server.id) { it.copy(archived = !item.archived) }
+                            })
+                            DropdownMenuItem(text = { Text("子任务（${item.subtasks.count { it.done }}/${item.subtasks.size}）") }, onClick = {
+                                entryMenu = false; subtaskDialog = true
+                            })
+                            DropdownMenuItem(text = { Text("移到回收站") }, onClick = {
+                                entryMenu = false; updateEntry(item.server.id) { it.copy(trashed = true, pinned = false) }
+                            })
+                        }
+                    }
+                }
+            }
+            if (subtaskDialog && !item.trashed) AlertDialog(
+                onDismissRequest = { subtaskDialog = false },
+                title = { Text("子任务") },
+                text = {
+                    Column {
+                        LazyColumn(Modifier.heightIn(max = 230.dp)) {
+                            items(item.subtasks, key = { it.id }) { task ->
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                                    Checkbox(checked = task.done, enabled = !busy && !item.conflict, onCheckedChange = { done ->
+                                        updateEntry(item.server.id) { current ->
+                                            current.copy(subtasks = current.subtasks.map { if (it.id == task.id) it.copy(done = done) else it })
+                                        }
+                                    })
+                                    Text(task.text, modifier = Modifier.weight(1f))
+                                    TextButton(enabled = !busy && !item.conflict, onClick = {
+                                        updateEntry(item.server.id) { current -> current.copy(subtasks = current.subtasks.filterNot { it.id == task.id }) }
+                                    }) { Text("移除") }
+                                }
+                            }
+                        }
+                        OutlinedTextField(value = newSubtask, onValueChange = { newSubtask = it.take(500) }, singleLine = true, label = { Text("新子任务") })
+                        TextButton(enabled = !busy && !item.conflict && newSubtask.isNotBlank() && item.subtasks.size < 200, onClick = {
+                            val text = newSubtask.trim()
+                            updateEntry(item.server.id, onPersisted = { if (newSubtask.trim() == text) newSubtask = "" }) { current ->
+                                current.copy(subtasks = current.subtasks + P14R4Subtask(
+                                    UUID.randomUUID().toString(), text, order = (current.subtasks.maxOfOrNull { it.order } ?: -1) + 1,
+                                ))
+                            }
+                        }) { Text("添加") }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { subtaskDialog = false }) { Text("关闭") } },
+            )
             fun edit(title: String, body: String) {
                 unsavedId = item.server.id; unsavedTitle = title; unsavedBody = body
                 rows = rows.map { if (it.server.id == item.server.id) it.copy(draftTitle = title, draftBody = body) else it }
@@ -255,11 +358,11 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
                     catch (_: Exception) { status = "本机写入失败，请保留页面内容并重试" }
                 }
             }
-            OutlinedTextField(enabled = !busy, value = item.draftTitle, onValueChange = { edit(it, item.draftBody) }, label = { Text("标题") }, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(enabled = !busy, value = item.draftBody, onValueChange = { edit(item.draftTitle, it) }, label = { Text("正文") }, modifier = Modifier.fillMaxWidth().weight(1f))
+            OutlinedTextField(enabled = !busy && !item.trashed, value = item.draftTitle, onValueChange = { edit(it, item.draftBody) }, label = { Text("标题") }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(enabled = !busy && !item.trashed, value = item.draftBody, onValueChange = { edit(item.draftTitle, it) }, label = { Text("正文") }, modifier = Modifier.fillMaxWidth().weight(1f))
             P14R4MediaSection(owner = item.server.id, state = mediaState, remote = item.server.attachments, enabled = !busy && mediaState != null, compact = keyboardVisible, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia)
             if (item.conflict) Text("其他设备已修改此记录。本机草稿已保留，未覆盖云端。", color = MaterialTheme.colorScheme.error)
-            if (!keyboardVisible) Button(enabled = !busy && !item.conflict, onClick = {
+            if (!keyboardVisible) Button(enabled = !busy && !item.conflict && !item.trashed, onClick = {
                 busy = true
                 scope.launch {
                     try {

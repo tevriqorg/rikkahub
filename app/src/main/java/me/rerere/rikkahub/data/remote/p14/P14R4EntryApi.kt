@@ -16,6 +16,14 @@ import java.io.IOException
 @Serializable
 internal data class P14R4Tag(val name: String, val source: String)
 @Serializable
+internal data class P14R4Subtask(
+    @SerialName("subtask_id") val id: String,
+    val text: String,
+    val done: Boolean = false,
+    val order: Int = 0,
+)
+
+@Serializable
 internal data class P14R4Entry(
     @SerialName("entry_id") val id: String,
     val title: String,
@@ -24,6 +32,11 @@ internal data class P14R4Entry(
     @SerialName("conversation_id") val conversationId: String? = null,
     val tags: List<P14R4Tag> = emptyList(),
     val attachments: List<P14R4Attachment> = emptyList(),
+    val completed: Boolean = false,
+    val pinned: Boolean = false,
+    val archived: Boolean = false,
+    val trashed: Boolean = false,
+    val subtasks: List<P14R4Subtask> = emptyList(),
 )
 @Serializable
 internal data class P14R4Attachment(
@@ -42,6 +55,11 @@ internal data class P14R4EntryPatch(
     @SerialName("expected_updated_at") val expectedUpdatedAt: String,
     val title: String,
     @SerialName("body_text") val body: String,
+    val completed: Boolean? = null,
+    val pinned: Boolean? = null,
+    val archived: Boolean? = null,
+    val trashed: Boolean? = null,
+    val subtasks: List<P14R4Subtask>? = null,
 ) {
     init { require(operationId.isNotBlank() && expectedUpdatedAt.isNotBlank()) }
 }
@@ -86,8 +104,9 @@ internal class P14R4EntryApi(http: OkHttpClient, baseUrl: String, private val de
             json.decodeFromJsonElement<P14R4Entry>(rawEntry)
         }
     }
-    suspend fun listEntries(offset: Int = 0): P14R4EntryPage = json.decodeFromString(call(
-        route().addQueryParameter("offset", offset.toString()).addQueryParameter("limit", "100").build().toString()))
+    suspend fun listEntries(offset: Int = 0, allStates: Boolean = false): P14R4EntryPage = json.decodeFromString(call(
+        route().addQueryParameter("offset", offset.toString()).addQueryParameter("limit", "100")
+            .apply { if (allStates) addQueryParameter("scope", "all") }.build().toString()))
     suspend fun entry(id: String): P14R4Entry = json.decodeFromString(call(route(id).build().toString()))
     suspend fun patch(id: String, patch: P14R4EntryPatch): P14R4Entry = json.decodeFromString(
         call(route(id).build().toString(), json.encodeToString(patch)))
