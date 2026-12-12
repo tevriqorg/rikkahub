@@ -98,6 +98,28 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {'events': events, 'next_after': len(state.events), 'watermark': len(state.events), 'has_more': False})
         if path == '/v1/notifications' and not post:
             return self.reply(200, [])
+        # Match the authenticated native ActivityProjection read, not arbitrary control routes.
+        activity_cid = next((cid for cid in CONVERSATIONS
+                             if path == f'/v1/conversations/{cid}/activities'), None)
+        if activity_cid is not None and not post:
+            try:
+                limit = int(query.get('limit', ['100'])[0])
+                if set(query) - {'limit'} or not 1 <= limit <= 500:
+                    raise ValueError()
+            except ValueError:
+                return self.violation('invalid synthetic activities query')
+            with state.condition:
+                completed = [turn for turn in reversed(list(state.turns.values()))
+                             if turn['conversation_id'] == activity_cid and turn['final']]
+                activities = [
+                    {'activity_id': 'synthetic-activity-' + turn['message_id'],
+                     'entry_id': CONVERSATIONS[activity_cid], 'conversation_id': activity_cid,
+                     'kind': 'chat_generation', 'state': 'completed', 'phase': 'synthetic final',
+                     'progress_percent': 100, 'backend_ref': {}, 'result_ref': None,
+                     'interaction_id': None, 'revision': 1, 'created_at': STAMP, 'updated_at': STAMP}
+                    for turn in completed[:limit]
+                ]
+            return self.reply(200, activities)
         if path.startswith('/v1/conversations/') and path.endswith('/messages'):
             cid = path.split('/')[3]
             if cid not in CONVERSATIONS:
