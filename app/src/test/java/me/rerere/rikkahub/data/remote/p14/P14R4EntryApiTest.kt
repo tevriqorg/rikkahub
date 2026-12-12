@@ -63,4 +63,22 @@ class P14R4EntryApiTest {
         P14R4EntryApi(http, "https://p14.example/v1", "synthetic").probe()
     }
 
+    @Test fun directoryCursorIsOptInAndOpaqueWithoutChangingCredentialRoute() = runTest {
+        val requests = mutableListOf<Request>()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            requests.add(chain.request())
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("synthetic")
+                .body("""{"items":[],"has_more":false,"next_cursor":null,"snapshot_at":"2026-12-12T00:00:00Z"}""".toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        val api = P14R4EntryApi(http, "https://p14.example/tenant/v1", "synthetic")
+        assertFalse(api.conversationDirectory("free").hasMore!!)
+        api.conversationDirectory("entry", "opaque+/= token")
+        assertEquals("/tenant/v1/conversations", requests[0].url.encodedPath)
+        assertEquals("cursor", requests[0].url.queryParameter("pagination"))
+        assertNull(requests[0].url.queryParameter("cursor"))
+        assertEquals("opaque+/= token", requests[1].url.queryParameter("cursor"))
+        assertEquals("entry", requests[1].url.queryParameter("folder"))
+        assertTrue(requests.all { it.header("Authorization") == "Bearer synthetic" && it.method == "GET" })
+    }
+
 }

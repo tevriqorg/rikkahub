@@ -17,7 +17,12 @@ internal data class P14R4ConversationSummary(
 )
 
 @Serializable
-internal data class P14R4ConversationPage(val items: List<P14R4ConversationSummary>)
+internal data class P14R4ConversationPage(
+    val items: List<P14R4ConversationSummary>,
+    @SerialName("has_more") val hasMore: Boolean? = null,
+    @SerialName("next_cursor") val nextCursor: String? = null,
+    @SerialName("snapshot_at") val snapshotAt: String? = null,
+)
 
 @Serializable
 internal data class P14R4HistoryMessage(
@@ -44,7 +49,7 @@ internal data class P14R4DrawerDirectory(
 )
 
 internal class P14R4ConversationDirectory(
-    private val list: suspend (String) -> List<P14R4ConversationSummary>,
+    private val list: suspend (String, String?) -> P14R4ConversationPage,
     private val history: suspend (String, Int) -> P14R4HistoryPage,
 ) {
     suspend fun directory(scope: String): P14R4DrawerDirectory {
@@ -53,14 +58,36 @@ internal class P14R4ConversationDirectory(
         var capped = false
         val seen = mutableSetOf<String>()
         val rows = folders.flatMap { folder ->
-            list(folder).also { page ->
-                require(page.size <= DIRECTORY_LIMIT)
-                capped = capped || page.size == DIRECTORY_LIMIT
-                require(page.all {
+            val collected = mutableListOf<P14R4ConversationSummary>()
+            val cursors = mutableSetOf<String>()
+            var cursor: String? = null
+            var snapshot: String? = null
+            do {
+                val page = list(folder, cursor)
+                require(page.items.size <= DIRECTORY_LIMIT)
+                require(page.items.all {
                     it.id.isNotBlank() && it.folder == folder && !it.archived &&
                         seen.add(it.id) && (if (folder == "free") it.entryId == null else !it.entryId.isNullOrBlank())
                 })
-            }
+                collected.addAll(page.items)
+                if (page.hasMore == null) {
+                    // Original M1 ignores the opt-in query. Never call its first page repeatedly.
+                    require(cursor == null && page.nextCursor == null)
+                    capped = capped || page.items.size == DIRECTORY_LIMIT
+                    break
+                }
+                require(!page.snapshotAt.isNullOrBlank())
+                if (snapshot == null) snapshot = page.snapshotAt else require(snapshot == page.snapshotAt)
+                if (page.hasMore) {
+                    require(page.items.isNotEmpty() && !page.nextCursor.isNullOrBlank())
+                    require(cursors.add(page.nextCursor)) { "Repeated directory cursor" }
+                    cursor = page.nextCursor
+                } else {
+                    require(page.nextCursor == null)
+                    cursor = null
+                }
+            } while (cursor != null)
+            collected
         }
         return P14R4DrawerDirectory(rows.sortedWith(
             compareByDescending<P14R4ConversationSummary> { it.pinned }
