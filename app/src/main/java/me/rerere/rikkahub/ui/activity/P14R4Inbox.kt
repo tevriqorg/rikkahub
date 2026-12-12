@@ -34,6 +34,7 @@ import coil3.compose.AsyncImage
 @Composable
 internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Unit, onAi: () -> Unit, onLocalRecords: () -> Unit, onBack: () -> Unit) {
     val context = LocalContext.current
+    val bodyPreview by rememberP14R4BodyPreview()
     val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val scope = rememberCoroutineScope()
     val store = remember(connection) { P14R4EntryStore.open(context, connection) }
@@ -305,7 +306,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
                 items(visibleRows.filter { row -> tag == null || row.effectiveTags.any { it.name == tag } }.sortedByDescending { it.pinned }, key = { it.server.id }) { row ->
                     Column(Modifier.fillMaxWidth().clickable { selected = row.server.id }.padding(vertical = 12.dp)) {
                         Text((if (row.completed) "✓ " else "") + row.draftTitle, style = MaterialTheme.typography.titleMedium)
-                        Text(row.draftBody.take(120), maxLines = 2)
+                        if (bodyPreview) Text(row.draftBody.take(120), maxLines = 2)
                         Text(row.effectiveTags.joinToString(" ") { "#${it.name}" }, style = MaterialTheme.typography.labelSmall)
                     }
                 }

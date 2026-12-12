@@ -2,6 +2,10 @@ package me.rerere.rikkahub.ui.pages.setting
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +29,7 @@ import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -34,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -103,6 +109,24 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     val context = LocalContext.current
     val p14R4Workspace = me.rerere.rikkahub.ui.activity.rememberP14R4Workspace()
     var p14SyncQueued by remember { mutableStateOf(false) }
+    val p14BodyPreview by me.rerere.rikkahub.ui.activity.rememberP14R4BodyPreview()
+    val p14PreferenceScope = rememberCoroutineScope()
+    var p14PreviewSaving by remember { mutableStateOf(false) }
+    var p14PreviewFailed by remember { mutableStateOf(false) }
+    fun setP14BodyPreview(enabled: Boolean) {
+        if (p14PreviewSaving) return
+        p14PreviewSaving = true
+        p14PreferenceScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    me.rerere.rikkahub.ui.activity.P14R4ListPreferences(context).setBodyPreview(enabled)
+                }
+                p14PreviewFailed = false
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { p14PreviewFailed = true }
+            finally { p14PreviewSaving = false }
+        }
+    }
     val settings by vm.settings.collectAsStateWithLifecycle()
     val launchCount by vm.launchCount.collectAsStateWithLifecycle()
     val filesManager: FilesManager = koinInject()
@@ -240,6 +264,13 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         headlineContent = { Text(if (p14R4Workspace) "服务器连接、配对与 AI 配置" else "连接与 AI 配置") },
                     )
                     if (p14R4Workspace) {
+                        item(
+                            onClick = { setP14BodyPreview(!p14BodyPreview) },
+                            leadingContent = { CardGroupIcon(HugeIcons.LookTop, containerColor=containerColor, contentColor=contentColor) },
+                            headlineContent = { Text("列表正文预览") },
+                            supportingContent = { Text(if (p14PreviewFailed) "设置未能保存，请重试" else "在收集箱列表中显示两行正文") },
+                            trailingContent = { Switch(checked = p14BodyPreview, enabled = !p14PreviewSaving, onCheckedChange = ::setP14BodyPreview) },
+                        )
                         item(
                             onClick = { P14WorkspaceNavigation.openProfile(context) },
                             leadingContent = { CardGroupIcon(HugeIcons.Settings03, containerColor=containerColor, contentColor=contentColor) },

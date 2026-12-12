@@ -99,6 +99,8 @@ class P14R4EntryInstrumentedTest {
         credentials.save(provider, server.url, "synthetic-device")
         credentials.markActive(provider, server.url)
         val scenario = ActivityScenario.launch<P14EntryActivity>(P14WorkspaceNavigation.inboxIntent(context))
+        val oldPreview = P14R4ListPreferences(context).bodyPreview()
+        P14R4ListPreferences(context).setBodyPreview(true)
         var stage = "open Inbox"
         var primary: Throwable? = null
         try {
@@ -120,6 +122,10 @@ class P14R4EntryInstrumentedTest {
             waitTag("settings-page-list")
             compose.onNodeWithTag("settings-page-list").performScrollToNode(hasText("收集箱（P14）"))
             compose.onNodeWithText("收集箱（P14）").assertIsDisplayed()
+            stage = "disable list body preview through native P14 settings"
+            compose.onNodeWithTag("settings-page-list").performScrollToNode(hasText("列表正文预览"))
+            compose.onNodeWithText("列表正文预览").performClick()
+            compose.waitUntil(10_000) { !P14R4ListPreferences(context).bodyPreview() }
 
             // ActivityScenario owns Inbox, not the Settings Activity on top of it.
             // Return to its resumed state before close() attempts to finish it.
@@ -129,6 +135,14 @@ class P14R4EntryInstrumentedTest {
             compose.onNodeWithTag("p14-tab-inbox").performClick()
             waitText("合成记录")
             compose.onNodeWithTag("p14-tab-inbox").assertIsSelected()
+            compose.onNodeWithText("合成正文").assertDoesNotExist()
+            scenario.recreate()
+            waitText("合成记录")
+            compose.onNodeWithText("合成正文").assertDoesNotExist()
+            compose.onNodeWithText("合成记录").performClick()
+            // Presentation preference must never hide or clear the editable source.
+            waitText("合成正文")
+            compose.onNodeWithText("正文").assertIsDisplayed()
         } catch (error: Throwable) {
             throw AssertionError("P14 native navigation failed at: $stage", error).also { primary = it }
         } finally {
@@ -139,7 +153,7 @@ class P14R4EntryInstrumentedTest {
                 if (failure == null) throw cleanup
                 failure.addSuppressed(cleanup)
             } finally {
-                try { credentials.clear(provider) } finally { server.close() }
+                try { credentials.clear(provider); P14R4ListPreferences(context).setBodyPreview(oldPreview) } finally { server.close() }
             }
         }
     }
