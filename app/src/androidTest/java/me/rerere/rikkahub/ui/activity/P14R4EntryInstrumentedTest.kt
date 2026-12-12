@@ -415,8 +415,14 @@ class P14R4EntryInstrumentedTest {
             }
             ActivityScenario.launch<me.rerere.rikkahub.RouteActivity>(Intent(context, me.rerere.rikkahub.RouteActivity::class.java)
                 .putExtra("conversationId", requireNotNull(nativeId).toString())).use {
-                waitText("异设备合成回复")
-                compose.onNodeWithText("异设备合成回复").assertIsDisplayed()
+                val messageBubble = hasTestTag("native-chat-message") and
+                    hasAnyDescendant(hasText("异设备合成回复"))
+                compose.waitUntil(30_000) {
+                    compose.onAllNodes(messageBubble, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                // Several nested text semantics are valid within one rendered message;
+                // matching the lazy message row still fails if the message is missing or duplicated.
+                compose.onNode(messageBubble, useUnmergedTree = true).assertIsDisplayed()
             }
         } finally {
             kotlinx.coroutines.runBlocking {
