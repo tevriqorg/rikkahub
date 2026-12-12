@@ -72,7 +72,12 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
         mediaState = withContext(Dispatchers.IO) { runCatching { mediaStore.state() }.getOrNull() }
     }
     // The existing WorkManager path also drains the same durable queue after process restart.
-    LaunchedEffect(connection) { while (true) { sync(); delay(5_000) } }
+    LaunchedEffect(connection) {
+        // Restore acknowledged local content before waiting for any network request.
+        rows = withContext(Dispatchers.IO) { runCatching { store.entries() }.getOrDefault(emptyList()) }
+        mediaState = withContext(Dispatchers.IO) { runCatching { mediaStore.state() }.getOrNull() }
+        while (true) { sync(); delay(5_000) }
+    }
     val item = rows.firstOrNull { it.server.id == selected }?.let {
         if (unsavedId == it.server.id) it.copy(draftTitle = unsavedTitle, draftBody = unsavedBody) else it
     }
@@ -125,7 +130,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
         scope.launch {
             try { completion.await(); mediaState = withContext(Dispatchers.IO) { mediaStore.state() } }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { status = "附件未写入队列，源文件仍保留，请重试" }
+            catch (_: Exception) { status = "附件未写入队列、未提交服务器，请重新选择或重试" }
             finally { importsPending-- }
         }
     }
@@ -174,16 +179,17 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
         if (quickAdd) {
             TextButton(onClick = { navigate { quickAdd = false } }) { Text("返回收集箱") }
             Text("Quick Add", style = MaterialTheme.typography.headlineSmall)
-            OutlinedTextField(enabled = !busy, value = quickText ?: mediaState?.draftText.orEmpty(), onValueChange = { value ->
+            OutlinedTextField(enabled = !busy && mediaState != null, value = quickText ?: mediaState?.draftText.orEmpty(), onValueChange = { value ->
                 quickText = value
+                mediaState = mediaState?.copy(draftText = value)
                 val completion = writer.submit { mediaStore.text(value) }
                 scope.launch {
-                    try { completion.await(); if (quickText == value) quickText = null; mediaState = withContext(Dispatchers.IO) { mediaStore.state() } }
+                    try { completion.await(); mediaState = withContext(Dispatchers.IO) { mediaStore.state() }; if (quickText == value) quickText = null }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { status = "草稿写入失败，请保留页面并重试" }
                 }
             }, label = { Text("记录内容") }, modifier = Modifier.fillMaxWidth().weight(1f))
-            mediaState?.let { P14R4MediaSection(owner = "draft:${it.draftId}", state = mediaState, remote = emptyList(), enabled = !busy, compact = keyboardVisible, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia) }
+            mediaState?.let { P14R4MediaSection(owner = "draft:${it.draftId}", state = mediaState, remote = emptyList(), enabled = !busy && mediaState != null, compact = keyboardVisible, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia) }
             Button(enabled = !busy && importsPending == 0 && mediaState != null, onClick = {
                 busy = true
                 scope.launch {
@@ -203,7 +209,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
             Text(pendingEntry.title, style = MaterialTheme.typography.titleLarge)
             Text(pendingEntry.body, modifier = Modifier.weight(1f))
             Text(if (pendingEntry.conflict) "提交冲突，本机内容保留" else "已保存在本机，等待同步")
-            P14R4MediaSection(owner = pendingEntry.id, state = mediaState, remote = emptyList(), enabled = !busy, compact = keyboardVisible, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia)
+            P14R4MediaSection(owner = pendingEntry.id, state = mediaState, remote = emptyList(), enabled = !busy && mediaState != null, compact = keyboardVisible, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia)
         } else if (item == null) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 TextButton(onClick = { navigate { P14WorkspaceNavigation.openNativeDrawer(context) } }) { Text("≡ 会话") }
@@ -250,7 +256,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
             }
             OutlinedTextField(enabled = !busy, value = item.draftTitle, onValueChange = { edit(it, item.draftBody) }, label = { Text("标题") }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(enabled = !busy, value = item.draftBody, onValueChange = { edit(item.draftTitle, it) }, label = { Text("正文") }, modifier = Modifier.fillMaxWidth().weight(1f))
-            P14R4MediaSection(owner = item.server.id, state = mediaState, remote = item.server.attachments, enabled = !busy, compact = keyboardVisible, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia)
+            P14R4MediaSection(owner = item.server.id, state = mediaState, remote = item.server.attachments, enabled = !busy && mediaState != null, compact = keyboardVisible, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia)
             if (item.conflict) Text("其他设备已修改此记录。本机草稿已保留，未覆盖云端。", color = MaterialTheme.colorScheme.error)
             if (!keyboardVisible) Button(enabled = !busy && !item.conflict, onClick = {
                 busy = true

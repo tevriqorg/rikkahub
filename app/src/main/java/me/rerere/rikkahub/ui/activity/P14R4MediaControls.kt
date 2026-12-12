@@ -52,7 +52,7 @@ internal fun P14R4MediaControls(owner: String, enabled: Boolean, compact: Boolea
             val target = File(context.filesDir, "p14_r4_scan_${UUID.randomUUID()}.jpg")
             scanPath = target.path
             scan.launch(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target))
-        } catch (_: Exception) { onError("无法打开系统相机，扫描草稿保留在本机") }
+        } catch (_: Exception) { onError("无法打开系统相机，请检查是否安装了相机应用") }
     }
     fun startRecording() {
         var created: MediaRecorder? = null
