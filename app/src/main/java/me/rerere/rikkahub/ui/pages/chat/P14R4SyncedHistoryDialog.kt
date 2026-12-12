@@ -8,17 +8,22 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.remote.p14.P14R4ConversationDirectory
 import me.rerere.rikkahub.data.remote.p14.P14R4ConversationSummary
 import me.rerere.rikkahub.data.remote.p14.P14R4HistoryMessage
 
-/** History is read-only until the existing native provider is bound to this exact server ID. */
+/** Preview remains available when exact-ID continuation has not been confirmed by this endpoint. */
 @Composable
 internal fun P14R4SyncedHistoryDialog(
     summary: P14R4ConversationSummary,
     reader: P14R4ConversationDirectory,
+    onContinue: suspend () -> Unit,
     onClose: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
+    var opening by remember { mutableStateOf(false) }
+    var openError by remember { mutableStateOf(false) }
     var rows by remember(summary, reader) { mutableStateOf(emptyList<P14R4HistoryMessage>()) }
     var offset by remember(summary, reader) { mutableStateOf(0) }
     var hasMore by remember(summary, reader) { mutableStateOf(false) }
@@ -42,6 +47,7 @@ internal fun P14R4SyncedHistoryDialog(
         title = { Text(summary.title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (openError) Text("暂时无法安全续聊，请检查连接和 P14 助手后重试")
                 Text(if (summary.entryId == null) "自由对话 · 同步历史" else "关联记录 · 同步历史")
                 LazyColumn(Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(rows, key = { it.id }) { message ->
@@ -62,6 +68,15 @@ internal fun P14R4SyncedHistoryDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onClose) { Text("关闭") } },
+        confirmButton = { TextButton(enabled = !opening, onClick = {
+            opening = true
+            scope.launch {
+                try { onContinue() }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { openError = true }
+                finally { opening = false }
+            }
+        }) { Text(if (opening) "正在打开…" else "继续和 AI 聊") } },
+        dismissButton = { TextButton(onClick = onClose) { Text("关闭") } },
     )
 }

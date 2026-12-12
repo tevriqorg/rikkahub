@@ -318,9 +318,69 @@ class P14R4EntryInstrumentedTest {
             assertTrue(server.remoteHistoryReads.any { it == "/v1/conversations/free-remote/messages" })
             assertTrue(server.remoteHistoryWrites.isEmpty())
             assertTrue(server.conversationCreates.isEmpty())
+            // An older paired endpoint must not turn Continue into a newly created chat.
+            val dao = me.rerere.rikkahub.data.remote.p14.P14ProductDatabase.get(context).dao()
+            val before = kotlinx.coroutines.runBlocking { dao.localConversations().map { it.conversationId }.toSet() }
+            compose.onNodeWithText("继续和 AI 聊").performClick()
+            waitText("暂时无法安全续聊，请检查连接和 P14 助手后重试")
+            val after = kotlinx.coroutines.runBlocking { dao.localConversations().map { it.conversationId }.toSet() }
+            assertEquals(before, after)
+            assertTrue(server.remoteHistoryWrites.isEmpty())
+            assertTrue(server.conversationCreates.isEmpty())
             compose.onNodeWithText("关闭").performClick()
             androidx.test.espresso.Espresso.pressBackUnconditionally()
         } finally { scenario.close(); credentials.clear(provider); server.close() }
+    }
+
+    @Test fun verifiedRemoteFreeHistoryProjectsIntoNativeActivityAndPreservesServerIdentity() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture(withRemoteHistory = true, supportsResume = true)
+        val store = org.koin.core.context.GlobalContext.get().get<me.rerere.rikkahub.data.datastore.SettingsStore>()
+        val native = org.koin.core.context.GlobalContext.get().get<me.rerere.rikkahub.data.repository.ConversationRepository>()
+        val credentials = P14RuntimeCredentialStore(context)
+        val providerId = kotlin.uuid.Uuid.random()
+        val model = me.rerere.ai.provider.Model(modelId = "p14-hermes")
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, me.rerere.rikkahub.data.remote.p14.P14ProductDatabase::class.java).build()
+        var nativeId: kotlin.uuid.Uuid? = null
+        val original = kotlinx.coroutines.runBlocking { store.awaitLoaded() }
+        try {
+            val assistant = original.assistants.first { it.id == original.assistantId }.copy(chatModelId = model.id)
+            val settings = original.copy(providers = listOf(me.rerere.ai.provider.ProviderSetting.OpenAI(
+                id = providerId, models = listOf(model), baseUrl = server.url, apiKey = "synthetic-device")),
+                assistants = original.assistants.map { if (it.id == assistant.id) assistant else it })
+            credentials.save(providerId.toString(), server.url, "synthetic-device")
+            credentials.markActive(providerId.toString(), server.url)
+            kotlinx.coroutines.runBlocking {
+                store.update { settings }
+                val connection = requireNotNull(credentials.activeConnection())
+                val api = me.rerere.rikkahub.data.remote.p14.P14R4EntryApi(okhttp3.OkHttpClient(), server.url, "synthetic-device")
+                assertTrue(me.rerere.rikkahub.data.remote.p14.P14R4CapabilityGate.open(context, connection).resolve { api.probe() })
+                val product = me.rerere.rikkahub.data.remote.p14.P14ProductRepository(context, okhttp3.OkHttpClient(), db)
+                nativeId = product.adoptR4Conversation("free-remote", settings, native)
+                val id = requireNotNull(nativeId)
+                assertEquals("free-remote", product.nativeResumeId(id.toString(), providerId.toString()))
+                val accepted = product.acceptRikkaMessage(id.toString(), id.toString(),
+                    me.rerere.ai.ui.UIMessage(role = me.rerere.ai.core.MessageRole.USER,
+                        parts = listOf(me.rerere.ai.ui.UIMessagePart.Text("同一会话的合成后续"))), assistant.id.toString(), model.id.toString())
+                assertEquals("free-remote", accepted.conversationId)
+                assertEquals("", accepted.entryId)
+                assertEquals("free-remote", db.dao().pendingOutbox().single().conversationId)
+                assertEquals("SEND_MESSAGE", db.dao().pendingOutbox().single().operationType)
+                assertTrue(db.dao().observeEntries().first().isEmpty())
+                assertTrue(server.conversationCreates.isEmpty())
+            }
+            ActivityScenario.launch<me.rerere.rikkahub.RouteActivity>(Intent(context, me.rerere.rikkahub.RouteActivity::class.java)
+                .putExtra("conversationId", requireNotNull(nativeId).toString())).use {
+                waitText("异设备合成回复")
+                compose.onNodeWithText("异设备合成回复").assertIsDisplayed()
+            }
+        } finally {
+            kotlinx.coroutines.runBlocking {
+                nativeId?.let { native.getConversationById(it)?.let { conversation -> native.deleteConversation(conversation) } }
+                store.update { original }
+            }
+            db.close(); credentials.clear(providerId.toString()); server.close()
+        }
     }
 
     @Test fun actualTagEditorUsesGuardedWriteAndKeepsDraftAfterConflict() {
@@ -371,6 +431,7 @@ class P14R4EntryInstrumentedTest {
         private val r4Failure: Int? = null,
         private val withRemoteHistory: Boolean = false,
         private val withGuardedTags: Boolean = false,
+        private val supportsResume: Boolean = false,
     ) : AutoCloseable {
         private val socket = ServerSocket(0, 20, java.net.InetAddress.getByName("127.0.0.1"))
         val url = "http://127.0.0.1:${socket.localPort}/v1"
@@ -406,6 +467,8 @@ class P14R4EntryInstrumentedTest {
         }.toString()
         @Synchronized private fun response(method: String, path: String, payload: String): Pair<Int, String> {
             val route = path.substringBefore('?')
+            if (method == "GET" && route == "/v1/remote-runtime/session" && supportsResume)
+                return 200 to """{"conversation_id":"free-remote","entry_id":null}"""
             if (route == "/v1/entries/synthetic-unbound/tags") {
                 if (method == "PUT") legacyTagWrites.add(route)
                 if (method != "PATCH" || !withGuardedTags) return 405 to "{}"
@@ -480,7 +543,7 @@ class P14R4EntryInstrumentedTest {
             val (code, json) = response(first[0], first[1], bytes.toString(Charsets.UTF_8))
             val data = json.toByteArray(Charsets.UTF_8)
             client.getOutputStream().apply {
-                write("HTTP/1.1 $code Synthetic\r\nContent-Type: application/json\r\nContent-Length: ${data.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                write("HTTP/1.1 $code Synthetic\r\nContent-Type: application/json\r\n${if (supportsResume) "X-P14-Conversation-Resume: 1\r\n" else ""}Content-Length: ${data.size}\r\nConnection: close\r\n\r\n".toByteArray())
                 write(data); flush()
             }
         }

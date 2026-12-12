@@ -128,6 +128,7 @@ fun ChatDrawerContent(
     val toaster = LocalToaster.current
     val isPlayStore = rememberIsPlayStoreVersion()
     val repo = koinInject<ConversationRepository>()
+    val p14Product = remember { me.rerere.rikkahub.data.remote.p14.P14ProductRepository(context, OkHttpClient()) }
 
     val activity = context as ComponentActivity
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
@@ -166,7 +167,13 @@ fun ChatDrawerContent(
     val selectedHistory = remoteSelection
     val historyReader = remoteReader
     if (selectedHistory != null && historyReader != null) {
-        P14R4SyncedHistoryDialog(selectedHistory, historyReader) { remoteSelection = null }
+        P14R4SyncedHistoryDialog(selectedHistory, historyReader,
+            onContinue = {
+                val id = p14Product.adoptR4Conversation(selectedHistory.id, settings, repo)
+                remoteSelection = null
+                workspaceDrawer?.close()
+                navigateToChatPage(navController, id)
+            }, onClose = { remoteSelection = null })
     }
     val folders by drawerVm.folders.collectAsStateWithLifecycle()
     val selectedFolderId by drawerVm.selectedFolderId.collectAsStateWithLifecycle()

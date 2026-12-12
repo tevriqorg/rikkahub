@@ -294,8 +294,11 @@ internal class P14ProductRepository(
         initialViews: Set<String> = emptySet(),
     ): P14AcceptedMutation = withContext(Dispatchers.IO) {
         require(message.role == MessageRole.USER) { "P14 local acceptance only accepts user messages" }
-        val ids = compatIds(externalSessionId)
         val existing = dao.conversationByExternalSession(externalSessionId)
+        val ids = existing?.let { CompatIds(it.entryId, it.conversationId) } ?: compatIds(externalSessionId)
+        if (existing != null && existing.conversationId != compatIds(externalSessionId).conversationId) {
+            nativeResumeId(localConversationId) // Fail closed before accepting an adopted send.
+        }
         // Retrying the exact same saved draft after a crash must not reset ACKED work,
         // overwrite a synced message or create a second Entry.
         dao.message(message.id.toString())?.let { saved ->
@@ -365,12 +368,117 @@ internal class P14ProductRepository(
         P14AcceptedMutation(localEntryId, ids.conversationId, message.id.toString(), operationId)
     }
 
+    /** Validate an authoritative ID before creating any local native projection. No remote writes. */
+    suspend fun adoptR4Conversation(
+        serverId: String,
+        settings: me.rerere.rikkahub.data.datastore.Settings,
+        native: me.rerere.rikkahub.data.repository.ConversationRepository,
+    ): Uuid = withContext(Dispatchers.IO) {
+        val connection = requireNotNull(credentialStore.activeConnection())
+        check(P14R4CapabilityGate.open(appContext, connection).confirmed())
+        val entryId = P14NativeResumeApi(http, connection).verify(serverId)
+        val assistant = settings.assistants.firstOrNull { it.id == settings.assistantId }
+            ?: error("Choose a P14 assistant")
+        val provider = settings.providers.firstOrNull { provider ->
+            provider.id.toString() == connection.providerId
+        } ?: error("The paired P14 provider is unavailable")
+        val model = provider.models.firstOrNull {
+            it.id == (assistant.chatModelId ?: settings.chatModelId) && it.modelId == "p14-hermes"
+        } ?: error("Choose a P14 Remote assistant for this paired endpoint")
+        val prior = dao.conversation(serverId)
+        val localId = prior?.localConversationId?.let(Uuid::parse) ?: Uuid.parse(UUID.nameUUIDFromBytes(
+            "p14-native:${connection.providerId}:${connection.baseUrl}:$serverId".toByteArray()).toString())
+        val existingNative = native.getConversationById(localId)
+        check(prior?.assistantId == null || prior.assistantId == assistant.id.toString()) { "Use the original P14 assistant" }
+        check(existingNative == null || existingNative.assistantId == assistant.id) { "Use the original P14 assistant" }
+        val api = P14R4EntryApi(http, connection.baseUrl, connection.bearerToken)
+        val messages = mutableListOf<P14R4HistoryMessage>()
+        var offset = 0
+        do {
+            val page = api.conversationHistory(serverId, offset)
+            check(page.conversationId == serverId && page.entryId == entryId)
+            check(page.nextOffset == offset + page.items.size && (!page.hasMore || page.items.isNotEmpty()))
+            check(page.items.all { it.conversationId == serverId && it.id.isNotBlank() })
+            check(page.items.map { it.id }.distinct().size == page.items.size)
+            check(page.items.none { next -> messages.any { it.id == next.id } })
+            messages += page.items
+            offset = page.nextOffset
+        } while (page.hasMore)
+        // The device history endpoint explicitly requests newest first.
+        messages.reverse()
+        val resumeScope = "${connection.providerId}\u0000${connection.baseUrl.trimEnd('/')}"
+        check(appContext.getSharedPreferences("p14-native-resume", Context.MODE_PRIVATE).edit()
+            .putString(localId.toString(), resumeScope).commit()) { "Resume binding was not persisted" }
+        val now = System.currentTimeMillis()
+        database.withTransaction {
+            if (entryId != null && dao.entry(entryId) == null) dao.upsertEntry(P14EntryEntity(entryId, "", now))
+            dao.upsertConversation(prior?.copy(entryId = entryId.orEmpty(), externalSessionId = localId.toString(),
+                localConversationId = localId.toString(), assistantId = assistant.id.toString(), modelId = model.id.toString())
+                ?: P14ProductConversationEntity(serverId, entryId.orEmpty(), localId.toString(),
+                    localId.toString(), now, assistantId = assistant.id.toString(), modelId = model.id.toString()))
+            messages.forEachIndexed { index, message ->
+                val old = dao.message(message.id)
+                if (old == null || old.deliveryState == "SYNCED") dao.upsertMessage(P14ProductMessageEntity(
+                    message.id, serverId, message.role, message.body, tombstone = message.tombstone,
+                    deliveryState = "SYNCED", createdAtEpochMs = old?.createdAtEpochMs ?: now - messages.size + index))
+            }
+        }
+        val nodes = messages.filter { it.role in setOf("user", "assistant") }.map { row ->
+            val id = if (row.role == "assistant") p14ServerAssistantUuid(row.id)
+                else runCatching { Uuid.parse(row.id) }.getOrElse { p14ServerAssistantUuid("user:${row.id}") }
+            me.rerere.rikkahub.data.model.MessageNode.of(UIMessage(id,
+                if (row.role == "user") MessageRole.USER else MessageRole.ASSISTANT,
+                listOf(UIMessagePart.Text(if (row.tombstone) "消息已删除" else row.body))))
+        }
+        if (existingNative == null) native.insertConversation(
+            me.rerere.rikkahub.data.model.Conversation.ofId(localId, assistant.id).copy(
+                title = messages.firstOrNull()?.body?.take(70).orEmpty().ifBlank { "P14" }, messageNodes = nodes,
+                config = me.rerere.rikkahub.data.model.ConversationConfig(chatModelId = model.id,
+                    runtimeMode = me.rerere.rikkahub.data.model.AssistantRuntimeMode.REMOTE)))
+        else {
+            check(existingNative.assistantId == assistant.id) { "Use the original P14 assistant for this conversation" }
+            val merged = existingNative.messageNodes.toMutableList()
+            nodes.forEachIndexed { index, node ->
+                val knownIndex = merged.indexOfFirst { old -> old.messages.any { it.id == node.currentMessage.id } }
+                if (knownIndex >= 0) {
+                    val old = merged[knownIndex]
+                    merged[knownIndex] = old.copy(messages = old.messages.map {
+                        if (it.id == node.currentMessage.id) node.currentMessage else it
+                    })
+                }
+                if (merged.none { old -> old.messages.any { it.id == node.currentMessage.id } }) {
+                    val next = nodes.drop(index + 1).firstOrNull { remote ->
+                        merged.any { old -> old.messages.any { it.id == remote.currentMessage.id } }
+                    }
+                    val insertion = next?.let { remote -> merged.indexOfFirst { old ->
+                        old.messages.any { it.id == remote.currentMessage.id }
+                    } } ?: merged.size
+                    merged.add(insertion, node)
+                }
+            }
+            if (merged != existingNative.messageNodes) native.updateConversation(existingNative.copy(messageNodes = merged))
+        }
+        localId
+    }
+
+    suspend fun nativeResumeId(localId: String, providerId: String? = null): String? {
+        val binding = dao.conversationByLocalId(localId) ?: return null
+        if (binding.conversationId == compatIds(localId).conversationId) return null
+        val connection = requireNotNull(credentialStore.activeConnection())
+        check(providerId == null || providerId == connection.providerId) { "Resume provider changed" }
+        check(appContext.getSharedPreferences("p14-native-resume", Context.MODE_PRIVATE).getString(localId, null) ==
+            "${connection.providerId}\u0000${connection.baseUrl.trimEnd('/')}") { "Resume endpoint changed" }
+        val entryId = P14NativeResumeApi(http, connection).verify(binding.conversationId)
+        check(entryId.orEmpty() == binding.entryId)
+        return binding.conversationId
+    }
+
     suspend fun ensureR4NativeConversation(externalSessionId: String) = withContext(Dispatchers.IO) {
         val connection = credentialStore.activeConnection() ?: return@withContext
         if (!P14R4CapabilityGate.open(appContext, connection).confirmed()) return@withContext
         val conversation = dao.conversationByExternalSession(externalSessionId)
             ?: error("R4 conversation must be durably accepted before native completion")
-        if (conversation.entryId.isNotEmpty()) return@withContext
+        if (nativeResumeId(externalSessionId) != null || conversation.entryId.isNotEmpty()) return@withContext
         ensureFreeConversation(connection, conversation.conversationId)
     }
 

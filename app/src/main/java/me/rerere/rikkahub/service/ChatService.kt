@@ -506,6 +506,7 @@ class ChatService(
 
                 val userMessage = UIMessage(role = MessageRole.USER, parts = processedContent)
                 if (isP14Remote) {
+                    p14ProductRepository.nativeResumeId(conversationId.toString(), selectedModel?.findProvider(settings.providers)?.id?.toString())
                     // S0 acceptance: one P14-owned Room transaction persists the user mutation and Outbox
                     // before any P14 network call is allowed to run.
                     p14ProductRepository.acceptRikkaMessage(
@@ -727,10 +728,15 @@ class ChatService(
         val model = settings.getChatModelOf(initialConversation)
             ?: throw IllegalStateException("No chat model selected")
         val remoteRuntime = assistant.runtimeMode == AssistantRuntimeMode.REMOTE || model.modelId == "p14-hermes"
-        val generationAssistant = if (remoteRuntime) {
+        val resumeId = if (model.modelId == "p14-hermes") p14ProductRepository.nativeResumeId(conversationId.toString(), model.findProvider(settings.providers)?.id?.toString()) else null
+        val generationAssistant = (if (remoteRuntime) {
             assistant.copy(runtimeMode = AssistantRuntimeMode.REMOTE).forGenerationRuntime()
         } else {
             assistant.forGenerationRuntime()
+        }).let { configured ->
+            if (resumeId == null) configured else configured.copy(customHeaders =
+                configured.customHeaders.filterNot { it.name.equals("X-P14-Conversation-ID", true) } +
+                    me.rerere.ai.provider.CustomHeader("X-P14-Conversation-ID", resumeId))
         }
         val generationSettings = if (remoteRuntime && model.modelId == "p14-hermes") {
             val configured = model.findProvider(settings.providers) as? ProviderSetting.OpenAI
@@ -794,7 +800,9 @@ class ChatService(
             val session = sessionManager.getOrCreate(conversationId)
             generationLoop.generateText(
                 settings = generationSettings,
-                model = model,
+                model = if (resumeId == null) model else model.copy(customHeaders =
+                    model.customHeaders.filterNot { it.name.equals("X-P14-Conversation-ID", true) } +
+                        me.rerere.ai.provider.CustomHeader("X-P14-Conversation-ID", resumeId)),
                 processingStatus = session.processingStatus,
                 messages = conversation.currentMessages.let {
                     if (messageRange != null) {
