@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic protocol fixture only. Contains no server implementation or private data."""
 import argparse
+import datetime
 import json
 import threading
 import time
@@ -22,13 +23,14 @@ class State:
         mid = ('final-' if assistant else '') + turn['message_id']
         if any(e['entity_id'] == mid for e in self.events): return
         seq = len(self.events) + 1
+        event_stamp = (datetime.datetime(2026, 12, 12, tzinfo=datetime.timezone.utc) + datetime.timedelta(seconds=seq)).isoformat().replace('+00:00', 'Z')
         self.events.append({'event_id': 'synthetic-event-' + str(seq), 'sync_seq': seq,
             'event_type': 'conversation.message.created', 'entity_type': 'message', 'entity_id': mid,
-            'occurred_at': STAMP, 'payload': {'conversation': {'conversation_id': turn['conversation_id'],
+            'occurred_at': event_stamp, 'payload': {'conversation': {'conversation_id': turn['conversation_id'],
                 'entry_id': turn['entry_id'], 'created_at': STAMP}, 'message': {'message_id': mid,
                 'conversation_id': turn['conversation_id'], 'role': 'assistant' if assistant else 'user',
                 'body_text': turn['final'] if assistant else turn['text'], 'revision': 1,
-                'tombstone': False, 'created_at': STAMP, 'attachments': []}}})
+                'tombstone': False, 'created_at': event_stamp, 'attachments': []}}})
 
     def evidence(self):
         with self.condition:

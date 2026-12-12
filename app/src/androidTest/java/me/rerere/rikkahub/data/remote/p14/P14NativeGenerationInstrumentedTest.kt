@@ -93,6 +93,8 @@ class P14NativeGenerationInstrumentedTest {
                 val projected = chat.getConversationFlow(localId).value.currentMessages
                 assertEquals(1, projected.count { it.role == MessageRole.USER && it.toText() == question })
                 assertEquals(1, projected.count { it.role == MessageRole.ASSISTANT && it.toText() == expected })
+                val generatedBodies = projected.filter { it.role == MessageRole.ASSISTANT && it.toText().startsWith("deterministic final:") }.map { it.toText() }
+                assertEquals("Replay must not duplicate an earlier device's final", generatedBodies.size, generatedBodies.distinct().size)
                 assertEquals(1, dao.listMessages(serverId).count { it.role == "user" && it.bodyText == question })
                 assertEquals(1, dao.listMessages(serverId).count { it.role == "assistant" && it.bodyText == expected })
                 assertTrue(chat.errors.value.none { it.conversationId == localId })
