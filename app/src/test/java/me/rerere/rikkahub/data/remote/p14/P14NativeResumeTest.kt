@@ -37,4 +37,18 @@ class P14NativeResumeTest {
             assertTrue(runCatching { api("1", "{}", code).verify("shared") }.isFailure)
         }
     }
+    @Test fun `resumed outbox sends explicit conversation and requires acknowledgement`() = runBlocking {
+        val payload = """{"client_operation_id":"same-op","message_id":"same-message","text":"synthetic"}"""
+        api("1", "{}") {
+            assertEquals("POST", it.method)
+            assertEquals("/v1/conversations/shared/messages", it.url.encodedPath)
+            assertEquals("shared", it.header(P14_RESUME_HEADER))
+            assertEquals("Bearer synthetic", it.header("Authorization"))
+            val buffer = okio.Buffer()
+            it.body!!.writeTo(buffer)
+            assertEquals(payload, buffer.readUtf8())
+        }.sendMessage("shared", payload)
+        assertTrue(runCatching { api(null, "{}").sendMessage("shared", payload) }.isFailure)
+        assertTrue(runCatching { api("1", "{}", 409).sendMessage("shared", payload) }.exceptionOrNull() is P14RemoteHttpException)
+    }
 }

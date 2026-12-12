@@ -1102,10 +1102,14 @@ internal class P14ProductRepository(
             try {
                 // Adopted operations remain local while offline; verify exact-ID support
                 // against the same captured endpoint before sending their durable turn.
-                if (nativeResumeBindingId(operation.externalSessionId, connection.providerId) != null) {
+                val resumeId = nativeResumeBindingId(operation.externalSessionId, connection.providerId)
+                val explicitResume = if (resumeId == null) null else {
+                    check(resumeId == operation.conversationId) { "Resume conversation changed" }
                     check(credentialStore.activeConnection() == connection) { "Resume connection changed" }
-                    val expected = dao.conversation(operation.conversationId) ?: error("Resume binding missing")
-                    check(P14NativeResumeApi(http, connection).verify(operation.conversationId).orEmpty() == expected.entryId)
+                    val expected = dao.conversation(resumeId) ?: error("Resume binding missing")
+                    P14NativeResumeApi(http, connection).also {
+                        check(it.verify(resumeId).orEmpty() == expected.entryId)
+                    }
                 }
                 var payload = json.parseToJsonElement(operation.payloadJson).jsonObject
                 // Older Inbox candidates omitted QuoteSelection.source_revision, whose
@@ -1163,7 +1167,12 @@ internal class P14ProductRepository(
                 } else {
                     "conversations/${operation.conversationId}/messages"
                 }
-                post(connection, path, body.toString())
+                if (explicitResume != null) {
+                    check(operation.operationType == "SEND_MESSAGE") { "Invalid resumed conversation operation" }
+                    explicitResume.sendMessage(operation.conversationId, body.toString())
+                } else {
+                    post(connection, path, body.toString())
+                }
                 dao.markOutboxAcked(operation.clientOperationId, System.currentTimeMillis())
             } catch (error: P14RemoteHttpException) {
                 blockedConversations+=operation.conversationId
