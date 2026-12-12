@@ -7,6 +7,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.serialization.json.*
+import kotlinx.coroutines.flow.first
 import me.rerere.rikkahub.data.remote.p14.P14RuntimeCredentialStore
 import org.junit.Assert.*
 import org.junit.Rule
@@ -132,6 +133,7 @@ class P14R4EntryInstrumentedTest {
             assertEquals("", accepted.entryId)
             assertEquals("CREATE_FREE_CONVERSATION_WITH_MESSAGE", db.dao().pendingOutbox().single().operationType)
             assertNull(db.dao().entry(accepted.entryId))
+            assertTrue(db.dao().observeEntries().first().isEmpty())
             product.ensureR4NativeConversation(external)
             assertEquals(accepted.conversationId, server.conversationCreates.single()["conversation_id"]!!.jsonPrimitive.content)
             assertFalse(server.conversationCreates.single().containsKey("entry_id"))
