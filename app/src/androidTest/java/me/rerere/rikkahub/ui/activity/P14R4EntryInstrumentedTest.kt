@@ -1,6 +1,13 @@
 package me.rerere.rikkahub.ui.activity
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
+import android.graphics.Rect
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.compose.ui.test.*
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -110,7 +117,8 @@ class P14R4EntryInstrumentedTest {
             compose.onNodeWithText("≡ 会话").performClick()
             waitText(context.getString(me.rerere.rikkahub.R.string.chat_page_history))
             compose.onNodeWithText("通知").assertDoesNotExist()
-            androidx.test.espresso.Espresso.pressBackUnconditionally()
+            pressSystemBack()
+            waitTextHidden(context.getString(me.rerere.rikkahub.R.string.chat_page_history))
             waitTag("p14-tab-ai")
             compose.onNodeWithTag("p14-tab-ai").assertIsSelected()
 
@@ -134,7 +142,10 @@ class P14R4EntryInstrumentedTest {
             // ActivityScenario owns Inbox, not the Settings Activity on top of it.
             // Return to its resumed state before close() attempts to finish it.
             stage = "leave Settings and resume the Inbox scenario"
-            androidx.test.espresso.Espresso.pressBackUnconditionally()
+            pressSystemBack()
+            compose.waitUntil(15_000) {
+                compose.onAllNodesWithTag("settings-page-list").fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()
+            }
             waitTag("p14-tab-ai")
             compose.onNodeWithTag("p14-tab-inbox").performClick()
             waitText("合成记录")
@@ -184,7 +195,8 @@ class P14R4EntryInstrumentedTest {
             compose.onNodeWithTag(row).performTouchInput { swipeLeft(startX = width * 0.82f, endX = width * 0.18f) }
             waitText("打标签")
             assertFalse(server.trashed)
-            androidx.test.espresso.Espresso.pressBackUnconditionally()
+            pressSystemBack()
+            waitTextHidden("打标签")
             waitTag(ready)
             compose.onNodeWithTag(row).performTouchInput { longClick() }
             waitText("已选 1 项")
@@ -214,8 +226,7 @@ class P14R4EntryInstrumentedTest {
             compose.onNodeWithText("合成记录").performClick()
             waitText("添加截止日期")
             compose.onNodeWithText("添加截止日期").performClick()
-            androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withId(android.R.id.button1))
-                .perform(androidx.test.espresso.action.ViewActions.click())
+            tapPlatformDateConfirmation()
             compose.waitUntil(30_000) { server.dueAt != null }
             val savedDate = server.dueAt
             scenario.recreate()
@@ -385,7 +396,10 @@ class P14R4EntryInstrumentedTest {
             assertTrue(server.remoteHistoryWrites.isEmpty())
             assertTrue(server.conversationCreates.isEmpty())
             compose.onNodeWithText("关闭").performClick()
-            androidx.test.espresso.Espresso.pressBackUnconditionally()
+            waitTextHidden("自由对话 · 同步历史")
+            pressSystemBack()
+            waitTextHidden("P14 同步历史")
+            waitTag("p14-tab-ai")
         } finally { scenario.close(); credentials.clear(provider); server.close() }
     }
 
@@ -506,6 +520,63 @@ class P14R4EntryInstrumentedTest {
             assertTrue(server.legacyTagWrites.isEmpty())
             assertTrue(server.conversationCreates.isEmpty())
         } finally { scenario.close(); credentials.clear(provider); server.close() }
+    }
+
+    /** Send the user-visible Android Back action without binding it to Espresso's chosen View root. */
+    private fun pressSystemBack() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val automation = instrumentation.uiAutomation
+        compose.waitUntil(15_000) {
+            automation.rootInActiveWindow?.packageName?.toString() == instrumentation.targetContext.packageName
+        }
+        val down = SystemClock.uptimeMillis()
+        for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            assertTrue("System Back input was not delivered", automation.injectInputEvent(
+                KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_BACK, 0), true))
+        }
+    }
+
+    /** Locate the actual platform dialog button, then tap its visible target; no fixed coordinates. */
+    private fun tapPlatformDateConfirmation() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val automation = instrumentation.uiAutomation
+        val packageName = instrumentation.targetContext.packageName
+        val serviceInfo = automation.serviceInfo
+        val originalFlags = serviceInfo.flags
+        serviceInfo.flags = originalFlags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+            AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+        automation.serviceInfo = serviceInfo
+        try {
+            var target: Rect? = null
+            compose.waitUntil(15_000) {
+                target = automation.windows.asSequence()
+                    .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                    .mapNotNull { it.root }
+                    .flatMap { it.findAccessibilityNodeInfosByViewId("android:id/button1").asSequence() }
+                    .filter { it.packageName?.toString() == packageName && it.isVisibleToUser && it.isEnabled && it.isClickable }
+                    .map { node -> Rect().also { node.getBoundsInScreen(it) } }
+                    .filterNot { it.isEmpty }
+                    .singleOrNull()
+                target != null
+            }
+            val bounds = requireNotNull(target)
+            val down = SystemClock.uptimeMillis()
+            for (action in intArrayOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
+                    bounds.exactCenterX(), bounds.exactCenterY(), 0)
+                event.source = InputDevice.SOURCE_TOUCHSCREEN
+                try {
+                    assertTrue("Date confirmation input was not delivered", automation.injectInputEvent(event, true))
+                } finally { event.recycle() }
+            }
+        } finally {
+            serviceInfo.flags = originalFlags
+            automation.serviceInfo = serviceInfo
+        }
+    }
+
+    private fun waitTextHidden(text: String) = compose.waitUntil(15_000) {
+        compose.onNodeWithText(text).isNotDisplayed()
     }
 
     private fun waitText(text: String) = compose.waitUntil(30_000) {
