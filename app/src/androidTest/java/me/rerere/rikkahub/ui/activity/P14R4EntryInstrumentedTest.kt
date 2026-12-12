@@ -191,12 +191,47 @@ class P14R4EntryInstrumentedTest {
         } finally { scenario.close(); credentials.clear(provider); server.close() }
     }
 
+    @Test fun actualTagEditorUsesGuardedWriteAndKeepsDraftAfterConflict() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture(withGuardedTags = true)
+        val credentials = P14RuntimeCredentialStore(context)
+        val provider = "r4-guarded-tags-synthetic"
+        credentials.save(provider, server.url, "synthetic-device")
+        credentials.markActive(provider, server.url)
+        val scenario = ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java))
+        try {
+            waitText("合成记录")
+            compose.onNodeWithText("合成记录").performClick()
+            compose.onNodeWithText("更多").performClick()
+            compose.onNodeWithText("编辑标签").performClick()
+            compose.onNodeWithText("手动标签，每行一个").performTextReplacement("人工")
+            compose.onNodeWithText("应用").performClick()
+            compose.waitUntil(30_000) { server.tagWrites.any { it["tags"]?.jsonArray?.singleOrNull()?.jsonPrimitive?.content == "人工" } }
+            assertEquals(
+                "2026-12-12T04:00:00.123456Z",
+                server.tagWrites.first()["expected_updated_at"]?.jsonPrimitive?.content,
+            )
+            waitText("#合成 #人工")
+            server.tagConflict = true
+            compose.onNodeWithText("更多").performClick()
+            compose.onNodeWithText("编辑标签").performClick()
+            compose.onNodeWithText("手动标签，每行一个").performTextReplacement("本机保留")
+            compose.onNodeWithText("应用").performClick()
+            waitText("其他设备已修改此记录。本机草稿已保留，未覆盖云端。")
+            waitText("#合成 #本机保留")
+            assertEquals(listOf("人工"), server.acceptedManualTags)
+            assertTrue(server.legacyTagWrites.isEmpty())
+            assertTrue(server.conversationCreates.isEmpty())
+        } finally { scenario.close(); credentials.clear(provider); server.close() }
+    }
+
     private fun waitText(text: String) = compose.waitUntil(30_000) {
         compose.onAllNodesWithText(text).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
     }
     private class Fixture(
         private val r4Failure: Int? = null,
         private val withRemoteHistory: Boolean = false,
+        private val withGuardedTags: Boolean = false,
     ) : AutoCloseable {
         private val socket = ServerSocket(0, 20, java.net.InetAddress.getByName("127.0.0.1"))
         val url = "http://127.0.0.1:${socket.localPort}/v1"
@@ -204,6 +239,10 @@ class P14R4EntryInstrumentedTest {
         val conversationCreates = CopyOnWriteArrayList<JsonObject>()
         val remoteHistoryReads = CopyOnWriteArrayList<String>()
         val remoteHistoryWrites = CopyOnWriteArrayList<String>()
+        val tagWrites = CopyOnWriteArrayList<JsonObject>()
+        val legacyTagWrites = CopyOnWriteArrayList<String>()
+        @Volatile var tagConflict = false
+        @Volatile var acceptedManualTags = emptyList<String>()
         @Volatile var conflict = false
         @Volatile var body = "合成正文"
         @Volatile private var title = "合成记录"
@@ -214,10 +253,24 @@ class P14R4EntryInstrumentedTest {
             put("entry_id", "synthetic-unbound"); put("title", title); put("body_text", body)
             put("updated_at", version); put("conversation_id", JsonNull)
             put("completed", false); put("pinned", false); put("archived", false); put("trashed", false)
-            put("tags", JsonArray(emptyList())); put("subtasks", JsonArray(emptyList())); put("attachments", JsonArray(emptyList()))
+            put("tags", if (withGuardedTags) JsonArray(
+                listOf(buildJsonObject { put("name", "合成"); put("source", "ai") }) +
+                    acceptedManualTags.map { tag -> buildJsonObject { put("name", tag); put("source", "manual") } },
+            ) else JsonArray(emptyList()))
+            put("subtasks", JsonArray(emptyList())); put("attachments", JsonArray(emptyList()))
         }.toString()
         @Synchronized private fun response(method: String, path: String, payload: String): Pair<Int, String> {
             val route = path.substringBefore('?')
+            if (route == "/v1/entries/synthetic-unbound/tags") {
+                if (method == "PUT") legacyTagWrites.add(route)
+                if (method != "PATCH" || !withGuardedTags) return 405 to "{}"
+                val tags = Json.parseToJsonElement(payload).jsonObject
+                tagWrites.add(tags)
+                if (tagConflict || tags["expected_updated_at"]?.jsonPrimitive?.content != version) return 409 to "{}"
+                acceptedManualTags = tags.getValue("tags").jsonArray.map { it.jsonPrimitive.content }
+                version = "2026-12-12T06:00:00.123457Z"
+                return 200 to entry()
+            }
             if (route == "/v1/conversations/free-remote/messages") {
                 if (method != "GET") {
                     remoteHistoryWrites.add(route)
