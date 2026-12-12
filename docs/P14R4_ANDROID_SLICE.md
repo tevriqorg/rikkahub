@@ -74,7 +74,7 @@ new slice commits carry trailers and baseline history is preserved.
 
 Remaining M2 work: native drawer/server inventory acceptance, settings status completeness and
 TickTick interaction design, full tag editing/filter UI, archive/trash/subtasks,
-photo/scan/file/voice controls in detail, safe conflict resolution UX, R4 replay/WS
+photo/scan/file/voice device acceptance, safe conflict resolution UX, R4 replay/WS
 reducers, complete Quick Add convergence, force-kill and multi-device acceptance.
 Current R4 list refresh uses REST polling and retains cached rows; removed or
 archived remote rows need explicit reconciliation in the synchronization slice.
