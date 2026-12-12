@@ -394,6 +394,10 @@ internal class P14ProductRepository(
         val prior = dao.conversation(serverId)
         val localId = prior?.localConversationId?.let(Uuid::parse) ?: Uuid.parse(UUID.nameUUIDFromBytes(
             "p14-native:${connection.providerId}:${connection.baseUrl}:$serverId".toByteArray()).toString())
+        val resumeScope = "${connection.providerId}\u0000${connection.baseUrl.trimEnd('/')}"
+        val scopes = appContext.getSharedPreferences("p14-native-resume", Context.MODE_PRIVATE)
+        val priorScope = scopes.getString(localId.toString(), null)
+        check(priorScope == null || priorScope == resumeScope) { "Conversation history belongs to another P14 endpoint" }
         val existingNative = native.getConversationById(localId)
         check(prior?.assistantId == null || prior.assistantId == assistant.id.toString()) { "Use the original P14 assistant" }
         check(existingNative == null || existingNative.assistantId == assistant.id) { "Use the original P14 assistant" }
@@ -428,9 +432,8 @@ internal class P14ProductRepository(
         val rowsByNativeId = nativeRows.toMap()
         // Validate all projected media before changing either local store.
         val historyParts = nativeRows.associate { (id, row) -> id to p14HistoryText(row) }
-        val resumeScope = "${connection.providerId}\u0000${connection.baseUrl.trimEnd('/')}"
-        check(appContext.getSharedPreferences("p14-native-resume", Context.MODE_PRIVATE).edit()
-            .putString(localId.toString(), resumeScope).commit()) { "Resume binding was not persisted" }
+        check(credentialStore.activeConnection() == connection) { "Resume endpoint changed during adoption" }
+        check(scopes.edit().putString(localId.toString(), resumeScope).commit()) { "Resume binding was not persisted" }
         val now = System.currentTimeMillis()
         database.withTransaction {
             if (entryId != null && dao.entry(entryId) == null) dao.upsertEntry(P14EntryEntity(entryId, "", now))
