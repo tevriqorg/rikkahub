@@ -297,7 +297,7 @@ internal class P14ProductRepository(
         val existing = dao.conversationByExternalSession(externalSessionId)
         val ids = existing?.let { CompatIds(it.entryId, it.conversationId) } ?: compatIds(externalSessionId)
         if (existing != null && existing.conversationId != compatIds(externalSessionId).conversationId) {
-            nativeResumeId(localConversationId) // Fail closed before accepting an adopted send.
+            nativeResumeBindingId(localConversationId) // Local scope proof allows a durable offline turn.
         }
         // Retrying the exact same saved draft after a crash must not reset ACKED work,
         // overwrite a synced message or create a second Entry.
@@ -461,16 +461,22 @@ internal class P14ProductRepository(
         localId
     }
 
-    suspend fun nativeResumeId(localId: String, providerId: String? = null): String? {
+    suspend fun nativeResumeBindingId(localId: String, providerId: String? = null): String? {
         val binding = dao.conversationByLocalId(localId) ?: return null
         if (binding.conversationId == compatIds(localId).conversationId) return null
         val connection = requireNotNull(credentialStore.activeConnection())
         check(providerId == null || providerId == connection.providerId) { "Resume provider changed" }
         check(appContext.getSharedPreferences("p14-native-resume", Context.MODE_PRIVATE).getString(localId, null) ==
             "${connection.providerId}\u0000${connection.baseUrl.trimEnd('/')}") { "Resume endpoint changed" }
-        val entryId = P14NativeResumeApi(http, connection).verify(binding.conversationId)
-        check(entryId.orEmpty() == binding.entryId)
         return binding.conversationId
+    }
+
+    suspend fun nativeResumeId(localId: String, providerId: String? = null): String? {
+        val id = nativeResumeBindingId(localId, providerId) ?: return null
+        val connection = requireNotNull(credentialStore.activeConnection())
+        val entryId = P14NativeResumeApi(http, connection).verify(id)
+        check(entryId.orEmpty() == dao.conversation(id)?.entryId)
+        return id
     }
 
     suspend fun ensureR4NativeConversation(externalSessionId: String) = withContext(Dispatchers.IO) {
@@ -1071,6 +1077,13 @@ internal class P14ProductRepository(
             }
             dao.markOutboxInFlight(operation.clientOperationId)
             try {
+                // Adopted operations remain local while offline; verify exact-ID support
+                // against the same captured endpoint before sending their durable turn.
+                if (nativeResumeBindingId(operation.externalSessionId, connection.providerId) != null) {
+                    check(credentialStore.activeConnection() == connection) { "Resume connection changed" }
+                    val expected = dao.conversation(operation.conversationId) ?: error("Resume binding missing")
+                    check(P14NativeResumeApi(http, connection).verify(operation.conversationId).orEmpty() == expected.entryId)
+                }
                 var payload = json.parseToJsonElement(operation.payloadJson).jsonObject
                 // Older Inbox candidates omitted QuoteSelection.source_revision, whose
                 // Server default is 1. Their edited-source turns receive 409 before acceptance.

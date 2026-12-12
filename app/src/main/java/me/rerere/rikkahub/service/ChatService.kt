@@ -506,7 +506,7 @@ class ChatService(
 
                 val userMessage = UIMessage(role = MessageRole.USER, parts = processedContent)
                 if (isP14Remote) {
-                    p14ProductRepository.nativeResumeId(conversationId.toString(), selectedModel?.findProvider(settings.providers)?.id?.toString())
+                    p14ProductRepository.nativeResumeBindingId(conversationId.toString(), selectedModel?.findProvider(settings.providers)?.id?.toString())
                     // S0 acceptance: one P14-owned Room transaction persists the user mutation and Outbox
                     // before any P14 network call is allowed to run.
                     p14ProductRepository.acceptRikkaMessage(

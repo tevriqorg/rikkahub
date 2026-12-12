@@ -61,6 +61,6 @@ Remaining: history attachment projection/download and full native remote revisio
 identity handling are not complete. History uses existing offset paging (repeated IDs
 abort adoption without partial Room writes); simultaneous backdated insertion can still
 race the read. Preferences and Room/native projections are separate durable stores;
-process death between commits requires retry. Fresh capability proof is required for
-adopted sends, so offline continuation acceptance currently reports failure instead of
-queueing an unverified remote turn. No Hermes, production endpoint or real sensor was used.
+process death between commits requires retry. Previously adopted conversations accept offline turns using their durable endpoint/provider
+binding and exact Room identity. Fresh capability proof is required before outbox transmission
+and generation; unavailable/revoked/old endpoints leave the accepted turn pending for retry. No Hermes, production endpoint or real sensor was used.
