@@ -421,12 +421,13 @@ internal class P14ProductRepository(
             }
         }
         val nativeRows = messages.filter { it.role in setOf("user", "assistant") }.map { row ->
-            val id = if (row.role == "assistant") p14ServerAssistantUuid(row.id)
-                else runCatching { Uuid.parse(row.id) }.getOrElse { p14ServerAssistantUuid("user:${row.id}") }
+            val id = p14HistoryNativeId(row.id, row.role)
             id to row
         }
         check(nativeRows.map { it.first }.distinct().size == nativeRows.size) { "Native message identity collision" }
         val rowsByNativeId = nativeRows.toMap()
+        // Validate all projected media before changing either local store.
+        val historyParts = nativeRows.associate { (id, row) -> id to p14HistoryText(row) }
         val resumeScope = "${connection.providerId}\u0000${connection.baseUrl.trimEnd('/')}"
         check(appContext.getSharedPreferences("p14-native-resume", Context.MODE_PRIVATE).edit()
             .putString(localId.toString(), resumeScope).commit()) { "Resume binding was not persisted" }
@@ -440,14 +441,27 @@ internal class P14ProductRepository(
             messages.forEachIndexed { index, message ->
                 val old = dao.message(message.id)
                 if (old == null || old.deliveryState == "SYNCED") dao.upsertMessage(P14ProductMessageEntity(
-                    message.id, serverId, message.role, message.body, tombstone = message.tombstone,
+                    message.id, serverId, message.role, message.body, revision = message.revision ?: old?.revision ?: 1,
+                    tombstone = message.tombstone,
                     deliveryState = "SYNCED", createdAtEpochMs = old?.createdAtEpochMs ?: now - messages.size + index))
+                if (!message.tombstone && message.role in setOf("user", "assistant")) {
+                    message.attachments.forEach { media ->
+                        val key = p14HistoryAttachmentKey(message.id, media.id)
+                        val cached = dao.attachment(key)
+                        check(cached == null || (cached.messageId == message.id && cached.conversationId == serverId &&
+                            cached.remoteAttachmentId == media.id && cached.byteSize == media.byteSize)) { "Historical attachment identity collision" }
+                        dao.upsertAttachment(P14ProductAttachmentEntity(
+                            key, media.id, message.id, serverId, media.kind, media.mimeType, media.fileName,
+                            cached?.localLocator.orEmpty(), media.byteSize, media.durationMs, "SYNCED",
+                            cached?.createdAtEpochMs ?: now))
+                    }
+                }
             }
         }
         val nodes = nativeRows.map { (id, row) ->
             me.rerere.rikkahub.data.model.MessageNode.of(UIMessage(id,
                 if (row.role == "user") MessageRole.USER else MessageRole.ASSISTANT,
-                listOf(UIMessagePart.Text(if (row.tombstone) "消息已删除" else row.body))))
+                listOf(historyParts.getValue(id))))
         }
         if (existingNative == null) native.insertConversation(
             me.rerere.rikkahub.data.model.Conversation.ofId(localId, assistant.id).copy(
@@ -466,7 +480,7 @@ internal class P14ProductRepository(
                     merged[knownIndex] = old.copy(messages = old.messages.map { original ->
                         if (original.id != node.currentMessage.id) original else original.copy(parts =
                             if (serverRow.tombstone) listOf(UIMessagePart.Text("消息已删除"))
-                            else listOf(UIMessagePart.Text(serverRow.body)) + original.parts.filterNot { it is UIMessagePart.Text })
+                            else listOf(historyParts.getValue(node.currentMessage.id)) + original.parts.filterNot { it is UIMessagePart.Text })
                     })
                 }
                 if (merged.none { old -> old.messages.any { it.id == node.currentMessage.id } }) {
@@ -493,6 +507,29 @@ internal class P14ProductRepository(
             "${connection.providerId}\u0000${connection.baseUrl.trimEnd('/')}") { "Resume endpoint changed" }
         return binding.conversationId
     }
+
+    /** Resolve a native UUID within the adopted conversation, preserving its wire identity. */
+    internal suspend fun historicalMessageTarget(localId: String, nativeId: Uuid): P14ProductMessageEntity? =
+        withContext(Dispatchers.IO) {
+            val wireConversation = nativeResumeBindingId(localId) ?: return@withContext null
+            val candidates = dao.listMessages(wireConversation).filter { row ->
+                row.role in setOf("user", "assistant") && p14HistoryNativeId(row.messageId, row.role) == nativeId
+            }
+            check(candidates.size <= 1) { "Native message identity collision" }
+            candidates.singleOrNull()
+        }
+
+    internal suspend fun materializeHistoricalAttachment(localId: String, nativeId: Uuid, attachmentId: String): Uri =
+        withContext(Dispatchers.IO) {
+            val connection = requireNotNull(credentialStore.activeConnection())
+            val message = requireNotNull(historicalMessageTarget(localId, nativeId)) { "Historical message unavailable" }
+            val attachment = requireNotNull(dao.attachment(attachmentId)) { "Historical attachment unavailable" }
+            val remoteId = requireNotNull(attachment.remoteAttachmentId)
+            check(!message.tombstone && attachment.messageId == message.messageId &&
+                attachment.conversationId == message.conversationId &&
+                attachmentId == p14HistoryAttachmentKey(message.messageId, remoteId)) { "Historical attachment identity mismatch" }
+            materializeAttachment(attachmentId, connection)
+        }
 
     suspend fun nativeResumeId(localId: String, providerId: String? = null): String? {
         val id = nativeResumeBindingId(localId, providerId) ?: return null
@@ -879,16 +916,25 @@ internal class P14ProductRepository(
     /** Lazy authenticated binary retrieval; wire content_url is deliberately never trusted.
      * Metadata stays available while download fails. An incomplete temp file is never a locator.
      */
-    suspend fun materializeAttachment(localAttachmentId:String):Uri = withContext(Dispatchers.IO) {
+    suspend fun materializeAttachment(localAttachmentId:String):Uri = materializeAttachment(localAttachmentId, null)
+
+    private suspend fun materializeAttachment(localAttachmentId:String, requiredConnection:P14RuntimeConnection?):Uri = withContext(Dispatchers.IO) {
         mediaDownloadMutex.withLock {
             val attachment=requireNotNull(dao.attachment(localAttachmentId)) { "Attachment metadata unavailable" }
+            if (requiredConnection != null) check(credentialStore.activeConnection() == requiredConnection) { "Historical attachment endpoint changed" }
             attachment.localLocator.takeIf { it.startsWith("file:") }?.let { locator ->
                 val file=Uri.parse(locator).path?.let(::File)
                 if(file?.isFile==true) return@withLock Uri.fromFile(file)
             }
-            val connection=credentialStore.activeConnection() ?: error("Pair P14 before downloading media")
+            val connection=requiredConnection ?: credentialStore.activeConnection() ?: error("Pair P14 before downloading media")
             val remoteId=requireNotNull(attachment.remoteAttachmentId) { "Attachment has not reached Server" }
-            val metadataUrl=connection.baseUrl.toHttpUrl().newBuilder().addPathSegment("attachments").addPathSegment(remoteId).build()
+            val mediaBase = connection.baseUrl.toHttpUrl()
+            if (requiredConnection != null) {
+                require(mediaBase.isHttps || mediaBase.host in setOf("localhost", "127.0.0.1", "::1"))
+                require(mediaBase.username.isEmpty() && mediaBase.password.isEmpty() && mediaBase.query == null && mediaBase.fragment == null)
+                require(remoteId != "." && remoteId != ".." && '/' !in remoteId && remoteId.isNotBlank())
+            }
+            val metadataUrl=mediaBase.newBuilder().addPathSegment("attachments").addPathSegment(remoteId).build()
             val mediaHttp=http.newBuilder().followRedirects(false).followSslRedirects(false).build()
             val metadataRequest=Request.Builder().url(metadataUrl).header("Authorization","Bearer ${connection.bearerToken}").get().build()
             val metadata=mediaHttp.newCall(metadataRequest).execute().use { response ->
@@ -902,7 +948,9 @@ internal class P14ProductRepository(
             val expectedHash=metadata["sha256"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
             expectedHash?.let { require(it.matches(Regex("[0-9a-fA-F]{64}"))) { "Invalid attachment digest" } }
             val root=File(appContext.filesDir,"p14_remote_media").apply { mkdirs() }
-            val identity=MessageDigest.getInstance("SHA-256").digest(remoteId.toByteArray()).joinToString("") { "%02x".format(it) }
+            val cacheIdentity = if (requiredConnection == null) remoteId else
+                "${connection.providerId}\u0000${connection.baseUrl}\u0000$localAttachmentId"
+            val identity=MessageDigest.getInstance("SHA-256").digest(cacheIdentity.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
             val extension=android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(attachment.mimeType)
                 ?.takeIf { it.length in 1..8 && it.all(Char::isLetterOrDigit) }
             val destination=File(root,identity+(extension?.let { ".$it" } ?: ".bin"))
@@ -932,6 +980,7 @@ internal class P14ProductRepository(
                     val hash=digest.digest().joinToString("") { "%02x".format(it) }
                     expectedHash?.let { require(hash.equals(it,ignoreCase=true)) { "Attachment digest mismatch" } }
                 }
+                if (requiredConnection != null) check(credentialStore.activeConnection() == requiredConnection) { "Historical attachment endpoint changed" }
                 check(temporary.renameTo(destination)) { "Cannot finalize attachment download" }
                 val locator=Uri.fromFile(destination)
                 dao.setAttachmentLocalLocator(localAttachmentId,locator.toString())

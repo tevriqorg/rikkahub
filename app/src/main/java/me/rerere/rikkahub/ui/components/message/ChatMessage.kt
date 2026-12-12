@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.ui.components.message
 
+import android.widget.Toast
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
@@ -32,6 +34,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -52,6 +55,8 @@ import androidx.compose.ui.util.fastAll
 import androidx.compose.ui.util.fastForEach
 import androidx.compose.ui.util.fastForEachIndexed
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.debounce
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -73,6 +78,8 @@ import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.AssistantRuntimeMode
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.replaceRegexes
+import me.rerere.rikkahub.data.remote.p14.p14HistoryAttachmentRefs
+import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.components.richtext.buildMarkdownPreviewHtml
@@ -90,7 +97,9 @@ import me.rerere.rikkahub.utils.urlDecode
 import me.rerere.ui.charts.ChartCard
 import me.rerere.ui.charts.ChartSpec
 import me.rerere.ui.webview.WebViewContentCache
+import org.koin.compose.koinInject
 import java.util.Locale
+import kotlin.uuid.Uuid
 import kotlin.time.Duration.Companion.milliseconds
 
 @Composable
@@ -114,8 +123,10 @@ fun ChatMessage(
     onClearTranslation: (UIMessage) -> Unit = {},
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
+    p14ConversationId: Uuid? = null,
 ) {
     val message = node.messages[node.selectIndex]
+    val historicalAttachments = remember(message.parts) { message.parts.p14HistoryAttachmentRefs() }
     if (message.isContextCheckpoint) {
         ChatMessageContextCheckpoint(
             message = message,
@@ -142,7 +153,7 @@ fun ChatMessage(
         horizontalAlignment = if (message.role == MessageRole.USER) Alignment.End else Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        if (!message.parts.isEmptyUIMessage()) {
+        if (!message.parts.isEmptyUIMessage() || (p14ConversationId != null && historicalAttachments.isNotEmpty())) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth(),
@@ -162,6 +173,30 @@ fun ChatMessage(
                     nickname = settings.userNickname,
                     modifier = Modifier.weight(1f)
                 )
+            }
+        }
+        if (p14ConversationId != null && historicalAttachments.isNotEmpty()) {
+            val service = koinInject<ChatService>()
+            val scope = rememberCoroutineScope()
+            var opening by remember(message.id) { mutableStateOf<String?>(null) }
+            historicalAttachments.forEach { ref ->
+                ChatMessageFileChip(text = if (opening == ref.localId) "正在打开…" else ref.fileName, onClick = {
+                    if (opening == null) {
+                        opening = ref.localId
+                        scope.launch {
+                            try {
+                                val uri = service.materializeP14HistoricalAttachment(p14ConversationId, message.id, ref.localId)
+                                context.openLocalFile(uri.toString())
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                Toast.makeText(context, "暂时无法打开历史附件", Toast.LENGTH_SHORT).show()
+                            } finally {
+                                opening = null
+                            }
+                        }
+                    }
+                })
             }
         }
         ProvideTextStyle(textStyle) {

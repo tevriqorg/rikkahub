@@ -402,6 +402,14 @@ class P14R4EntryInstrumentedTest {
                 val refreshed = requireNotNull(native.getConversationById(id)).messageNodes.single().currentMessage
                 assertEquals("synthetic retained metadata", refreshed.translation)
                 assertTrue(refreshed.parts.any { it is me.rerere.ai.ui.UIMessagePart.Reasoning })
+                assertEquals("remote-assistant", product.historicalMessageTarget(id.toString(), refreshed.id)?.messageId)
+                val attachmentKey = me.rerere.rikkahub.data.remote.p14.p14HistoryAttachmentKey("remote-assistant", "fixture-audio")
+                val locator = product.materializeHistoricalAttachment(id.toString(), refreshed.id, attachmentKey)
+                assertEquals("P14 sample", java.io.File(requireNotNull(locator.path)).readText())
+                assertEquals(listOf("/v1/attachments/fixture-audio", "/v1/attachments/fixture-audio/content"), server.historyMediaReads)
+                assertTrue(runCatching {
+                    product.materializeHistoricalAttachment(id.toString(), kotlin.uuid.Uuid.random(), attachmentKey)
+                }.isFailure)
                 server.resumeOffline = true
                 val accepted = product.acceptRikkaMessage(id.toString(), id.toString(),
                     me.rerere.ai.ui.UIMessage(role = me.rerere.ai.core.MessageRole.USER,
@@ -420,9 +428,10 @@ class P14R4EntryInstrumentedTest {
                 compose.waitUntil(30_000) {
                     compose.onAllNodes(messageBubble, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
                 }
-                // Several nested text semantics are valid within one rendered message;
-                // matching the lazy message row still fails if the message is missing or duplicated.
+                // Match one actual message row, not multiple nested semantics for its text.
                 compose.onNode(messageBubble, useUnmergedTree = true).assertIsDisplayed()
+                compose.onNode(hasText("合成旧录音.m4a") and hasAnyAncestor(messageBubble),
+                    useUnmergedTree = true).assertIsDisplayed()
             }
         } finally {
             kotlinx.coroutines.runBlocking {
@@ -489,6 +498,7 @@ class P14R4EntryInstrumentedTest {
         val conversationCreates = CopyOnWriteArrayList<JsonObject>()
         val remoteHistoryReads = CopyOnWriteArrayList<String>()
         val remoteHistoryWrites = CopyOnWriteArrayList<String>()
+        val historyMediaReads = CopyOnWriteArrayList<String>()
         val tagWrites = CopyOnWriteArrayList<JsonObject>()
         val legacyTagWrites = CopyOnWriteArrayList<String>()
         @Volatile var resumeOffline = false
@@ -516,7 +526,7 @@ class P14R4EntryInstrumentedTest {
             ) else JsonArray(emptyList()))
             put("subtasks", JsonArray(emptyList())); put("attachments", JsonArray(emptyList()))
         }.toString()
-        @Synchronized private fun response(method: String, path: String, payload: String): Pair<Int, String> {
+        @Synchronized private fun response(method: String, path: String, payload: String, authorization: String?): Pair<Int, String> {
             val route = path.substringBefore('?')
             if (method == "GET" && route == "/v1/remote-runtime/session" && resumeOffline) return 503 to "{}"
             if (method == "GET" && route == "/v1/remote-runtime/session" && supportsResume)
@@ -531,6 +541,12 @@ class P14R4EntryInstrumentedTest {
                 version = "2026-12-12T06:00:00.123457Z"
                 return 200 to entry()
             }
+            if (method == "GET" && route in listOf("/v1/attachments/fixture-audio", "/v1/attachments/fixture-audio/content")) {
+                if (!supportsResume || authorization != "Bearer synthetic-device") return 401 to "{}"
+                historyMediaReads.add(route)
+                if (route.endsWith("/content")) return 200 to "P14 sample"
+                return 200 to """{"attachment_id":"fixture-audio","state":"READY","byte_size":10}"""
+            }
             if (route == "/v1/conversations/free-remote/messages") {
                 if (method != "GET") {
                     remoteHistoryWrites.add(route)
@@ -538,7 +554,7 @@ class P14R4EntryInstrumentedTest {
                 }
                 remoteHistoryReads.add(route)
                 if (!withRemoteHistory) return 404 to "{}"
-                return 200 to """{"conversation_id":"free-remote","entry_id":null,"items":[{"message_id":"remote-assistant","conversation_id":"free-remote","role":"assistant","body_text":"异设备合成回复","tombstone":false,"attachments":[]}],"has_more":false,"next_offset":1}"""
+                return 200 to """{"conversation_id":"free-remote","entry_id":null,"items":[{"message_id":"remote-assistant","conversation_id":"free-remote","role":"assistant","body_text":"异设备合成回复","tombstone":false,"attachments":${if (supportsResume) """[{"attachment_id":"fixture-audio","kind":"VOICE","mime_type":"audio/mp4","file_name":"合成旧录音.m4a","byte_size":10,"content_url":"https://p14.invalid/must-not-use"}]""" else "[]"}}],"has_more":false,"next_offset":1}"""
             }
             if (method == "GET" && route == "/v1/conversations") {
                 if (withRemoteHistory && path.contains("folder=free")) {
@@ -592,7 +608,8 @@ class P14R4EntryInstrumentedTest {
             val bytes = ByteArray(length)
             var count = 0
             while (count < length) { val n = input.read(bytes, count, length - count); if (n < 0) return; count += n }
-            val (code, json) = response(first[0], first[1], bytes.toString(Charsets.UTF_8))
+            val authorization = lines.firstOrNull { it.startsWith("Authorization:", true) }?.substringAfter(':')?.trim()
+            val (code, json) = response(first[0], first[1], bytes.toString(Charsets.UTF_8), authorization)
             val data = json.toByteArray(Charsets.UTF_8)
             client.getOutputStream().apply {
                 write("HTTP/1.1 $code Synthetic\r\nContent-Type: application/json\r\n${if (supportsResume) "X-P14-Conversation-Resume: 1\r\n" else ""}Content-Length: ${data.size}\r\nConnection: close\r\n\r\n".toByteArray())

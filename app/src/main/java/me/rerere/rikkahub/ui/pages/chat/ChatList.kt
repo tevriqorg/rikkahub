@@ -402,6 +402,7 @@ private fun ChatListNormal(
                             }
                         } else ChatMessage(
                             node = node,
+                            p14ConversationId = conversation.id,
                             model = node.currentMessage.modelId?.let(modelById::get)
                                 ?: node.currentMessage.snapshotModel(),
                             assistant = assistant,

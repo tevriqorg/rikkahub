@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ProviderSetting
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -21,8 +22,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import kotlin.uuid.Uuid
 
 internal class P14RemoteControlClient(
-    private val client: OkHttpClient,
+    http: OkHttpClient,
 ) {
+    private val client = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
     private val json = Json { ignoreUnknownKeys = true }
 
     data class SessionBinding(
@@ -111,16 +113,22 @@ internal class P14RemoteControlClient(
         provider: ProviderSetting.OpenAI,
         conversationId: String,
         messageId: Uuid,
+    ): MessageState = getMessageState(provider, conversationId, messageId.toString())
+
+    suspend fun getMessageState(
+        provider: ProviderSetting.OpenAI,
+        conversationId: String,
+        messageId: String,
     ): MessageState = withContext(Dispatchers.IO) {
         val body = request(
             provider = provider,
             method = "GET",
-            path = "/conversations/$conversationId/messages/$messageId",
+            path = p14HistoricalMessagePath(conversationId, messageId),
         )
         MessageState(
             revision = body["revision"]?.jsonPrimitive?.intOrNull
                 ?: error("P14 message state omitted revision"),
-            bodyText = body.requireString("body_text"),
+            bodyText = body["body_text"]?.jsonPrimitive?.contentOrNull ?: error("P14 message state omitted body_text"),
             deleted = body["deleted"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
                 ?: error("P14 message state omitted deleted"),
         )
@@ -132,11 +140,19 @@ internal class P14RemoteControlClient(
         messageId: Uuid,
         baseRevision: Int,
         text: String,
+    ): Int = editMessage(provider, conversationId, messageId.toString(), baseRevision, text)
+
+    suspend fun editMessage(
+        provider: ProviderSetting.OpenAI,
+        conversationId: String,
+        messageId: String,
+        baseRevision: Int,
+        text: String,
     ): Int = withContext(Dispatchers.IO) {
         val body = request(
             provider = provider,
             method = "POST",
-            path = "/conversations/$conversationId/messages/$messageId/edit",
+            path = p14HistoricalMessagePath(conversationId, messageId, "edit"),
             body = buildJsonObject {
                 put("client_operation_id", Uuid.random().toString())
                 put("base_revision", baseRevision)
@@ -152,11 +168,18 @@ internal class P14RemoteControlClient(
         conversationId: String,
         messageId: Uuid,
         baseRevision: Int,
+    ): Int = deleteMessage(provider, conversationId, messageId.toString(), baseRevision)
+
+    suspend fun deleteMessage(
+        provider: ProviderSetting.OpenAI,
+        conversationId: String,
+        messageId: String,
+        baseRevision: Int,
     ): Int = withContext(Dispatchers.IO) {
         val body = request(
             provider = provider,
             method = "POST",
-            path = "/conversations/$conversationId/messages/$messageId/delete",
+            path = p14HistoricalMessagePath(conversationId, messageId, "delete"),
             body = buildJsonObject {
                 put("client_operation_id", Uuid.random().toString())
                 put("base_revision", baseRevision)
@@ -276,4 +299,17 @@ internal class P14RemoteControlClient(
     private fun kotlinx.serialization.json.JsonObject.requireString(key: String): String =
         this[key]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
             ?: error("P14 response omitted $key")
+}
+
+/** Remote IDs are opaque path segments, never URL text, query strings, or route delimiters. */
+internal fun p14HistoricalMessagePath(conversationId: String, messageId: String, operation: String? = null): String {
+    require(listOf(conversationId, messageId).all {
+        it.isNotBlank() && it != "." && it != ".." && '/' !in it && '\\' !in it &&
+            it.none(Char::isISOControl)
+    }) { "Invalid P14 message path identity" }
+    require(operation == null || operation in setOf("edit", "delete"))
+    return HttpUrl.Builder().scheme("https").host("p14.invalid")
+        .addPathSegment("conversations").addPathSegment(conversationId)
+        .addPathSegment("messages").addPathSegment(messageId)
+        .apply { operation?.let { addPathSegment(it) } }.build().encodedPath
 }
