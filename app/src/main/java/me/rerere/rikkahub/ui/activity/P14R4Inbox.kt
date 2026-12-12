@@ -13,6 +13,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
@@ -34,7 +38,9 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
     val scope = rememberCoroutineScope()
     val store = remember(connection) { P14R4EntryStore.open(context, connection) }
     val api = remember(connection) { P14R4EntryApi(OkHttpClient(), connection.baseUrl, connection.bearerToken) }
+    val replay = remember(connection) { P14R4EntryReplay(store, api::replay, api::entry) }
     val mediaStore = remember(connection) { P14R4MediaStore.open(context, connection) }
+    val replayWakeups = remember(connection) { Channel<Unit>(Channel.CONFLATED) }
     var mediaState by remember(connection) { mutableStateOf<P14R4MediaState?>(null) }
     var quickAdd by rememberSaveable { mutableStateOf(false) }
     var quickText by rememberSaveable { mutableStateOf<String?>(null) }
@@ -62,12 +68,17 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
             withContext(Dispatchers.IO) {
             store.flush(api::patch)
             mediaStore.flush(api, store::ingest)
-            var offset = 0
-            do {
-                val page = api.listEntries(offset, allStates = true)
-                page.items.forEach(store::ingest)
-                offset += page.items.size
-            } while (page.hasMore && page.items.isNotEmpty())
+            if (store.needsDirectory()) {
+                var offset = 0
+                do {
+                    val page = api.listEntries(offset, allStates = true)
+                    require(!page.hasMore || page.items.isNotEmpty())
+                    page.items.forEach(store::ingest)
+                    offset += page.items.size
+                } while (page.hasMore)
+                store.markDirectoryLoaded()
+            }
+            replay.catchUp()
             selected?.let { store.ingest(api.entry(it)) }
             }
             status = null
@@ -81,7 +92,26 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
         // Restore acknowledged local content before waiting for any network request.
         rows = withContext(Dispatchers.IO) { runCatching { store.entries() }.getOrDefault(emptyList()) }
         mediaState = withContext(Dispatchers.IO) { runCatching { mediaStore.state() }.getOrNull() }
-        while (true) { sync(); delay(5_000) }
+        while (isActive) {
+            sync()
+            // HTTP polling also catches changes after a dropped or rejected socket.
+            withTimeoutOrNull(5_000) { replayWakeups.receive() }
+        }
+    }
+    LaunchedEffect(connection) {
+        var backoff = 500L
+        while (isActive) {
+            try {
+                val after = withContext(Dispatchers.IO) { store.replayCursor() }
+                api.liveWakeups(after).collect {
+                    replayWakeups.trySend(Unit)
+                    backoff = 500L
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* Foreground HTTP replay remains available. */ }
+            delay(backoff)
+            backoff = (backoff * 2).coerceAtMost(8_000L)
+        }
     }
     val item = rows.firstOrNull { it.server.id == selected }?.let {
         if (unsavedId == it.server.id) it.copy(draftTitle = unsavedTitle, draftBody = unsavedBody) else it

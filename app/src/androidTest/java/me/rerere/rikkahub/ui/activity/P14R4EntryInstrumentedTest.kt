@@ -193,6 +193,9 @@ class P14R4EntryInstrumentedTest {
             }
             if (method == "GET" && path.substringBefore('?') == "/v1/entries" && r4Failure != null) return r4Failure to "{}"
             if (method == "GET" && path.substringBefore('?') == "/v1/entries") return 200 to """{"items":[${entry()}],"has_more":false,"offset":0,"total":1,"limit":${if (path.contains("limit=1&") || path.endsWith("limit=1")) 1 else 100}}"""
+            if (method == "GET" && path.substringBefore('?') == "/v1/sync/events") {
+                return 200 to """{"events":[],"next_after":0,"watermark":0,"has_more":false}"""
+            }
             if (method == "GET" && path == "/v1/entries/synthetic-unbound") return 200 to entry()
             if (method == "PATCH" && path == "/v1/entries/synthetic-unbound") {
                 val patch = Json.parseToJsonElement(payload).jsonObject

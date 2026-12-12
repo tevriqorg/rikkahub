@@ -11,6 +11,8 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
+import java.time.Instant
+import kotlinx.serialization.json.JsonArray
 
 @Serializable
 internal data class P14R4LocalEntry(
@@ -30,20 +32,63 @@ internal data class P14R4LocalEntry(
         trashed != server.trashed || subtasks != server.subtasks
 }
 
+@Serializable
+private data class P14R4EntryDisk(
+    val rows: List<P14R4LocalEntry> = emptyList(),
+    val cursor: Long = 0,
+    val directoryLoaded: Boolean = false,
+)
+
 /** One atomic file per paired endpoint/provider. No token or other credentials are stored. */
 internal class P14R4EntryStore(private val read: () -> String?, private val write: (String) -> Unit) {
     private val json = Json { ignoreUnknownKeys = true }
-    private fun load(): List<P14R4LocalEntry> = read()?.let { json.decodeFromString(it) } ?: emptyList()
-    fun entries(): List<P14R4LocalEntry> = synchronized(diskLock) { load() }
+    private fun load(): P14R4EntryDisk = read()?.let { raw ->
+        // Upgrade pre-replay files without dropping offline drafts or pending operation IDs.
+        if (json.parseToJsonElement(raw) is JsonArray) P14R4EntryDisk(rows = json.decodeFromString(raw))
+        else json.decodeFromString(raw)
+    } ?: P14R4EntryDisk()
+    fun entries(): List<P14R4LocalEntry> = synchronized(diskLock) { load().rows }
+    fun replayCursor(): Long = synchronized(diskLock) { load().cursor }
+    fun needsDirectory(): Boolean = synchronized(diskLock) { !load().directoryLoaded }
+    fun markDirectoryLoaded() = synchronized(diskLock) {
+        val current = load()
+        if (!current.directoryLoaded) write(json.encodeToString(current.copy(directoryLoaded = true)))
+    }
     fun hasRetryableDelivery(): Boolean = entries().any { !it.conflict && (it.dirty || it.pending != null) }
     private fun change(block: (List<P14R4LocalEntry>) -> List<P14R4LocalEntry>) = synchronized(diskLock) {
-        write(json.encodeToString(block(load())))
+        val current = load()
+        write(json.encodeToString(current.copy(rows = block(current.rows))))
     }
-    fun ingest(entry: P14R4Entry) = change { rows ->
+    private fun canReplace(current: P14R4LocalEntry): Boolean =
+        !current.dirty && current.pending == null && !current.conflict
+
+    private fun older(first: String, second: String): Boolean =
+        runCatching { Instant.parse(first).isBefore(Instant.parse(second)) }.getOrDefault(false)
+
+    private fun merge(rows: List<P14R4LocalEntry>, entry: P14R4Entry): List<P14R4LocalEntry> {
         val old = rows.find { it.server.id == entry.id }
-        val next = if (old == null || (!old.dirty && old.pending == null && !old.conflict)) P14R4LocalEntry(entry)
-            else old // A refresh must never consume the edit's original optimistic-lock timestamp.
-        rows.filterNot { it.server.id == entry.id } + next
+        if (old != null && (!canReplace(old) || older(entry.updatedAt, old.server.updatedAt))) return rows
+        return rows.filterNot { it.server.id == entry.id } + P14R4LocalEntry(entry)
+    }
+    fun ingest(entry: P14R4Entry) = change { rows -> merge(rows, entry) }
+
+    /** Publish rows and cursor together; stale concurrent replay attempts must retry from disk. */
+    fun applyReplay(after: Long, through: Long, updates: List<P14R4ReplayChange>): Boolean = synchronized(diskLock) {
+        require(through >= after)
+        val current = load()
+        if (current.cursor != after) return@synchronized false
+        if (after == through) return@synchronized true
+        var rows = current.rows
+        for (update in updates) {
+            val entry = update.entry
+            rows = if (entry != null) merge(rows, entry) else rows.mapNotNull { row ->
+                if (row.server.id != update.id || older(update.occurredAt, row.server.updatedAt)) row
+                else if (canReplace(row)) null
+                else row.copy(conflict = true)
+            }
+        }
+        write(json.encodeToString(current.copy(rows = rows, cursor = through)))
+        true
     }
     fun edit(id: String, title: String, body: String) = change { rows ->
         rows.map { if (it.server.id == id) it.copy(draftTitle = title, draftBody = body) else it }

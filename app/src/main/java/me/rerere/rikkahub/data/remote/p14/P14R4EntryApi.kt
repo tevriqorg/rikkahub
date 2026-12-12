@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.data.remote.p14
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -10,6 +12,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 
@@ -107,6 +112,32 @@ internal class P14R4EntryApi(http: OkHttpClient, baseUrl: String, private val de
     suspend fun listEntries(offset: Int = 0, allStates: Boolean = false): P14R4EntryPage = json.decodeFromString(call(
         route().addQueryParameter("offset", offset.toString()).addQueryParameter("limit", "100")
             .apply { if (allStates) addQueryParameter("scope", "all") }.build().toString()))
+    suspend fun replay(after: Long): P14R4ReplayPage = json.decodeFromString(call(
+        mediaRoute("sync", "events").addQueryParameter("after", after.toString())
+            .addQueryParameter("limit", "100").build().toString(),
+    ))
+    /** Live frames wake the authenticated HTTP replay; they never write a cursor. */
+    fun liveWakeups(after: Long) = callbackFlow {
+        val url = mediaRoute("sync", "ws").addQueryParameter("after", after.toString()).build()
+        val socket = client.newWebSocket(
+            Request.Builder().url(url).header("Authorization", "Bearer $deviceToken").build(),
+            object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val type = runCatching { json.parseToJsonElement(text).jsonObject["type"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+                    if (type == "events" || type == "replay" || type == "ready") trySend(Unit)
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                    close()
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { close() }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { close(t) }
+            },
+        )
+        awaitClose { socket.cancel() }
+    }
     suspend fun entry(id: String): P14R4Entry = json.decodeFromString(call(route(id).build().toString()))
     suspend fun patch(id: String, patch: P14R4EntryPatch): P14R4Entry = json.decodeFromString(
         call(route(id).build().toString(), json.encodeToString(patch)))
