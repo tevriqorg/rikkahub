@@ -420,6 +420,13 @@ internal class P14ProductRepository(
                 }
             }
         }
+        val nativeRows = messages.filter { it.role in setOf("user", "assistant") }.map { row ->
+            val id = if (row.role == "assistant") p14ServerAssistantUuid(row.id)
+                else runCatching { Uuid.parse(row.id) }.getOrElse { p14ServerAssistantUuid("user:${row.id}") }
+            id to row
+        }
+        check(nativeRows.map { it.first }.distinct().size == nativeRows.size) { "Native message identity collision" }
+        val rowsByNativeId = nativeRows.toMap()
         val resumeScope = "${connection.providerId}\u0000${connection.baseUrl.trimEnd('/')}"
         check(appContext.getSharedPreferences("p14-native-resume", Context.MODE_PRIVATE).edit()
             .putString(localId.toString(), resumeScope).commit()) { "Resume binding was not persisted" }
@@ -437,9 +444,7 @@ internal class P14ProductRepository(
                     deliveryState = "SYNCED", createdAtEpochMs = old?.createdAtEpochMs ?: now - messages.size + index))
             }
         }
-        val nodes = messages.filter { it.role in setOf("user", "assistant") }.map { row ->
-            val id = if (row.role == "assistant") p14ServerAssistantUuid(row.id)
-                else runCatching { Uuid.parse(row.id) }.getOrElse { p14ServerAssistantUuid("user:${row.id}") }
+        val nodes = nativeRows.map { (id, row) ->
             me.rerere.rikkahub.data.model.MessageNode.of(UIMessage(id,
                 if (row.role == "user") MessageRole.USER else MessageRole.ASSISTANT,
                 listOf(UIMessagePart.Text(if (row.tombstone) "消息已删除" else row.body))))
@@ -456,8 +461,12 @@ internal class P14ProductRepository(
                 val knownIndex = merged.indexOfFirst { old -> old.messages.any { it.id == node.currentMessage.id } }
                 if (knownIndex >= 0) {
                     val old = merged[knownIndex]
-                    merged[knownIndex] = old.copy(messages = old.messages.map {
-                        if (it.id == node.currentMessage.id) node.currentMessage else it
+                    val serverRow = rowsByNativeId.getValue(node.currentMessage.id)
+                    // Keep local attachments, reasoning and message metadata on a history refresh.
+                    merged[knownIndex] = old.copy(messages = old.messages.map { original ->
+                        if (original.id != node.currentMessage.id) original else original.copy(parts =
+                            if (serverRow.tombstone) listOf(UIMessagePart.Text("消息已删除"))
+                            else listOf(UIMessagePart.Text(serverRow.body)) + original.parts.filterNot { it is UIMessagePart.Text })
                     })
                 }
                 if (merged.none { old -> old.messages.any { it.id == node.currentMessage.id } }) {

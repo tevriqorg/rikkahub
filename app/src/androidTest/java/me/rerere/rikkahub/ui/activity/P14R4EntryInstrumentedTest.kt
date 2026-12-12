@@ -391,6 +391,17 @@ class P14R4EntryInstrumentedTest {
                 nativeId = product.adoptR4Conversation("free-remote", settings, native)
                 val id = requireNotNull(nativeId)
                 assertEquals("free-remote", product.nativeResumeId(id.toString(), providerId.toString()))
+                val projected = requireNotNull(native.getConversationById(id))
+                native.updateConversation(projected.copy(messageNodes = projected.messageNodes.map { node ->
+                    node.copy(messages = node.messages.map { message -> message.copy(
+                        translation = "synthetic retained metadata",
+                        parts = message.parts + me.rerere.ai.ui.UIMessagePart.Reasoning("synthetic retained reasoning"),
+                    ) })
+                }))
+                assertEquals(id, product.adoptR4Conversation("free-remote", settings, native))
+                val refreshed = requireNotNull(native.getConversationById(id)).messageNodes.single().currentMessage
+                assertEquals("synthetic retained metadata", refreshed.translation)
+                assertTrue(refreshed.parts.any { it is me.rerere.ai.ui.UIMessagePart.Reasoning })
                 server.resumeOffline = true
                 val accepted = product.acceptRikkaMessage(id.toString(), id.toString(),
                     me.rerere.ai.ui.UIMessage(role = me.rerere.ai.core.MessageRole.USER,
