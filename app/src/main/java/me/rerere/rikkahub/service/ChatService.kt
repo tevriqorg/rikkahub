@@ -736,6 +736,7 @@ class ChatService(
             val configured = model.findProvider(settings.providers) as? ProviderSetting.OpenAI
                 ?: error("P14 Remote requires an OpenAI-compatible provider")
             val runtimeProvider = p14RuntimeAccess.prepare(configured)
+            p14ProductRepository.ensureR4NativeConversation(conversationId.toString())
             settings.copy(providers = settings.providers.map { provider ->
                 if (provider.id == configured.id) runtimeProvider else provider
             })

@@ -300,14 +300,20 @@ internal class P14ProductRepository(
         // overwrite a synced message or create a second Entry.
         dao.message(message.id.toString())?.let { saved ->
             require(saved.conversationId == ids.conversationId) { "Message identity reused across conversations" }
-            return@withContext P14AcceptedMutation(ids.entryId,ids.conversationId,message.id.toString(),"rk-op-${message.id}")
+            return@withContext P14AcceptedMutation(existing?.entryId ?: ids.entryId,ids.conversationId,message.id.toString(),"rk-op-${message.id}")
         }
         val now = System.currentTimeMillis()
         val text = message.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }.trim()
         val attachmentRows = productAttachments(message, ids.conversationId, now)
         require(text.isNotBlank() || attachmentRows.isNotEmpty()) { "P14 message has no user content" }
         val operationId = "rk-op-${message.id}"
-        val opType = if (existing == null) "CREATE_ENTRY_WITH_MESSAGE" else "SEND_MESSAGE"
+        val connection = credentialStore.activeConnection()
+        val r4 = connection?.let { P14R4CapabilityGate.open(appContext, it).confirmed() } == true
+        val opType = p14ChatOperation(existing != null, r4, deferAi)
+        val free = opType == "CREATE_FREE_CONVERSATION_WITH_MESSAGE"
+        // Legacy Room columns remain non-null for compatibility. Blank is only a local
+        // absent-reference adapter; no Entry row is inserted and it is never sent as entry_id.
+        val localEntryId = existing?.entryId ?: if (free) "" else ids.entryId
         val reply = message.parts.asSequence().mapNotNull { it.metadata?.get("p14_reply") as? JsonObject }.firstOrNull()
         val payload = buildJsonObject {
             put("text", text)
@@ -318,8 +324,8 @@ internal class P14ProductRepository(
 
         database.withTransaction {
             if (existing == null) {
-                dao.upsertEntry(P14EntryEntity(ids.entryId, text, now))
-                dao.upsertConversation(P14ProductConversationEntity(ids.conversationId, ids.entryId, externalSessionId, localConversationId, now, assistantId = assistantId, modelId = modelId))
+                if (!free) dao.upsertEntry(P14EntryEntity(ids.entryId, text, now))
+                dao.upsertConversation(P14ProductConversationEntity(ids.conversationId, localEntryId, externalSessionId, localConversationId, now, assistantId = assistantId, modelId = modelId))
             } else if (existing.localConversationId == null || existing.assistantId == null || existing.modelId == null) {
                 dao.upsertConversation(existing.copy(
                     localConversationId = existing.localConversationId ?: localConversationId,
@@ -344,19 +350,36 @@ internal class P14ProductRepository(
                     operationType = opType,
                     messageId = message.id.toString(),
                     conversationId = ids.conversationId,
-                    entryId = ids.entryId,
+                    entryId = localEntryId,
                     externalSessionId = externalSessionId,
                     payloadJson = payload,
                     createdAtEpochMs = now,
                 )
             )
-            if(existing==null) initialViews.filter {it in setOf("todo","idea","research","execute")}.forEach {view ->
+            if(existing==null && !free) initialViews.filter {it in setOf("todo","idea","research","execute")}.forEach {view ->
                 dao.upsertEntryView(P14EntryViewEntity(ids.entryId,view,true))
                 val viewOp=UUID.nameUUIDFromBytes("$operationId:view:$view".toByteArray()).toString()
                 dao.insertViewOutbox(P14ViewOutboxEntity(viewOp,ids.entryId,view,true))
             }
         }
-        P14AcceptedMutation(ids.entryId, ids.conversationId, message.id.toString(), operationId)
+        P14AcceptedMutation(localEntryId, ids.conversationId, message.id.toString(), operationId)
+    }
+
+    suspend fun ensureR4NativeConversation(externalSessionId: String) = withContext(Dispatchers.IO) {
+        val connection = credentialStore.activeConnection() ?: return@withContext
+        if (!P14R4CapabilityGate.open(appContext, connection).confirmed()) return@withContext
+        val conversation = dao.conversationByExternalSession(externalSessionId)
+            ?: error("R4 conversation must be durably accepted before native completion")
+        if (conversation.entryId.isNotEmpty()) return@withContext
+        ensureFreeConversation(connection, conversation.conversationId)
+    }
+
+    private fun ensureFreeConversation(connection: P14RuntimeConnection, conversationId: String) {
+        val response = json.parseToJsonElement(post(connection, "conversations", buildJsonObject {
+            put("conversation_id", conversationId)
+            put("client_operation_id", "free-$conversationId")
+        }.toString())).jsonObject
+        requireP14FreeConversation(conversationId, response)
     }
 
     suspend fun acceptEntryContinuation(conversationId: String, text: String): P14AcceptedMutation = withContext(Dispatchers.IO) {
@@ -505,11 +528,11 @@ internal class P14ProductRepository(
 
     private suspend fun seedBootstrapEntry(item:JsonObject) {
         val entryId=item.requiredString("entry_id")
-        val convoId=item.requiredString("conversation_id")
+        val convoId=item["conversation_id"]?.jsonPrimitive?.contentOrNull
         val created=item.epochMs("created_at",Instant.now().toString())
         val previous=dao.entry(entryId)
         if(previous==null) dao.upsertEntry(P14EntryEntity(entryId,item.stringOrEmpty("body_text"),created))
-        if(dao.conversation(convoId)==null)
+        if(!convoId.isNullOrBlank() && dao.conversation(convoId)==null)
             dao.upsertConversation(P14ProductConversationEntity(convoId,entryId,"remote-bootstrap:$convoId",null,created))
     }
 
@@ -649,7 +672,7 @@ internal class P14ProductRepository(
         }
         payload["conversation"]?.jsonObject?.let { item ->
             val id = item.requiredString("conversation_id")
-            val entryId = item.requiredString("entry_id")
+            val entryId = item["entry_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val existing = dao.conversation(id)
             dao.upsertConversation(
                 P14ProductConversationEntity(
@@ -971,6 +994,9 @@ internal class P14ProductRepository(
                 }
                 if (payload["reply_to_message_id"]?.jsonPrimitive?.contentOrNull != null) {
                     require("reply" in manifest.messageCapabilities) { "P14 Manifest disabled reply" }
+                }
+                if (operation.operationType == "CREATE_FREE_CONVERSATION_WITH_MESSAGE") {
+                    ensureFreeConversation(connection, operation.conversationId)
                 }
                 val attachmentIds = attachments.mapNotNull { it.remoteAttachmentId }
                 val body = buildJsonObject {

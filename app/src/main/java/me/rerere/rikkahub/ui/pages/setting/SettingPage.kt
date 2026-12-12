@@ -101,6 +101,8 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val navController = LocalNavController.current
     val context = LocalContext.current
+    val p14R4Workspace = me.rerere.rikkahub.ui.activity.rememberP14R4Workspace()
+    var p14SyncQueued by remember { mutableStateOf(false) }
     val settings by vm.settings.collectAsStateWithLifecycle()
     val launchCount by vm.launchCount.collectAsStateWithLifecycle()
     val filesManager: FilesManager = koinInject()
@@ -223,21 +225,38 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 val containerColor = MaterialTheme.colorScheme.secondaryContainer
                 val contentColor = MaterialTheme.colorScheme.onSecondaryContainer
                 CardGroup(
-                    title = { Text("收集箱") },
+                    title = { Text(if (p14R4Workspace) "收集箱（P14）" else "收集箱") },
                 ) {
                     item(
                         onClick = { P14WorkspaceNavigation.openInbox(context) },
                         leadingContent = { CardGroupIcon(HugeIcons.Folder01,containerColor=containerColor,contentColor=contentColor) },
-                        supportingContent = { Text("记录、归档和分类视图") },
+                        supportingContent = { Text(if (p14R4Workspace) "记录与轻量标签" else "记录、归档和分类视图") },
                         headlineContent = { Text("管理收集箱") },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingProvider) },
                         leadingContent = { CardGroupIcon(HugeIcons.Settings03,containerColor=containerColor,contentColor=contentColor) },
                         supportingContent = { Text("沿用 RikkaHub 原生服务商与模型配置") },
-                        headlineContent = { Text("连接与 AI 配置") },
+                        headlineContent = { Text(if (p14R4Workspace) "服务器连接、配对与 AI 配置" else "连接与 AI 配置") },
                     )
-                    item(
+                    if (p14R4Workspace) {
+                        item(
+                            onClick = { P14WorkspaceNavigation.openProfile(context) },
+                            leadingContent = { CardGroupIcon(HugeIcons.Settings03, containerColor=containerColor, contentColor=contentColor) },
+                            headlineContent = { Text("Profile") },
+                            supportingContent = { Text("配置与能力；不导出设备凭据") },
+                        )
+                        item(
+                            onClick = {
+                                me.rerere.rikkahub.data.remote.p14.P14RemoteWork.enqueue(context)
+                                p14SyncQueued = true
+                            },
+                            leadingContent = { CardGroupIcon(HugeIcons.Settings03, containerColor=containerColor, contentColor=contentColor) },
+                            headlineContent = { Text("同步与重试") },
+                            supportingContent = { Text(if (p14SyncQueued) "已安排后台同步；未发送内容保留在本机" else "重试持久 Outbox 中的待发送内容") },
+                        )
+                    }
+                    if (!p14R4Workspace) item(
                         onClick = { context.startActivity(Intent(context,P14InboxActivity::class.java)) },
                         leadingContent = { CardGroupIcon(HugeIcons.Notification01,containerColor=containerColor,contentColor=contentColor) },
                         supportingContent = { Text("通知收件箱与推送权限") },

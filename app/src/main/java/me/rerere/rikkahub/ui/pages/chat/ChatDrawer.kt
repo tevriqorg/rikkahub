@@ -188,6 +188,7 @@ fun ChatDrawerContent(
                     }
                 },
                 onNotifications = { context.startActivity(Intent(context, P14InboxActivity::class.java)) },
+                showNotifications = !me.rerere.rikkahub.ui.activity.rememberP14R4Workspace(),
             )
 
             BackupReminderCard(
@@ -622,6 +623,7 @@ internal fun RikkaHubPrimaryDrawerActions(
     onSearch: () -> Unit,
     onInbox: () -> Unit,
     onNotifications: () -> Unit,
+    showNotifications: Boolean = true,
 ) {
     Column {
         DrawerEntry(
@@ -637,7 +639,7 @@ internal fun RikkaHubPrimaryDrawerActions(
             text = "收集箱",
             onClick = onInbox,
         )
-        DrawerEntry(
+        if (showNotifications) DrawerEntry(
             icon = HugeIcons.Notification01,
             text = "通知",
             onClick = onNotifications,

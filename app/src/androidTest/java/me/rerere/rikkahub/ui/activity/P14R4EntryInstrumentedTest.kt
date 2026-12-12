@@ -89,6 +89,55 @@ class P14R4EntryInstrumentedTest {
             compose.onNodeWithText("开始和 AI 聊").assertIsDisplayed()
         } finally { scenario.close(); credentials.clear(provider) }
     }
+    @Test fun pairedR4InboxUsesNativeDrawerAndNativeSettingsGroup() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture()
+        val credentials = P14RuntimeCredentialStore(context)
+        val provider = "r4-navigation-synthetic"
+        credentials.save(provider, server.url, "synthetic-device")
+        credentials.markActive(provider, server.url)
+        val scenario = ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java))
+        try {
+            waitText("合成记录")
+            compose.onNodeWithTag("p14-tab-inbox").assertIsSelected()
+            compose.onNodeWithText("≡ 会话").performClick()
+            waitText(context.getString(me.rerere.rikkahub.R.string.chat_page_history))
+            compose.onNodeWithText("通知").assertDoesNotExist()
+            androidx.test.espresso.Espresso.pressBackUnconditionally()
+            compose.onNodeWithTag("p14-tab-ai").assertIsSelected()
+            compose.onNodeWithTag("p14-tab-inbox").performClick()
+            waitText("合成记录")
+            compose.onNodeWithText("设置").performClick()
+            compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("收集箱（P14）"))
+            compose.onNodeWithText("收集箱（P14）").assertIsDisplayed()
+        } finally { scenario.close(); credentials.clear(provider); server.close() }
+    }
+
+    @Test fun nativeFreeAcceptanceDoesNotInsertEntryAndCreatesConversationBeforeFacade() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture()
+        val credentials = P14RuntimeCredentialStore(context)
+        val provider = "r4-free-synthetic"
+        credentials.save(provider, server.url, "synthetic-device")
+        credentials.markActive(provider, server.url)
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, me.rerere.rikkahub.data.remote.p14.P14ProductDatabase::class.java).build()
+        try { kotlinx.coroutines.runBlocking {
+            val connection = requireNotNull(credentials.activeConnection())
+            val api = me.rerere.rikkahub.data.remote.p14.P14R4EntryApi(okhttp3.OkHttpClient(), server.url, "synthetic-device")
+            assertTrue(me.rerere.rikkahub.data.remote.p14.P14R4CapabilityGate.open(context, connection).resolve { api.probe() })
+            val product = me.rerere.rikkahub.data.remote.p14.P14ProductRepository(context, okhttp3.OkHttpClient(), db)
+            val external = java.util.UUID.randomUUID().toString()
+            val accepted = product.acceptRikkaMessage(external, external,
+                me.rerere.ai.ui.UIMessage(role = me.rerere.ai.core.MessageRole.USER, parts = listOf(me.rerere.ai.ui.UIMessagePart.Text("合成自由对话"))), null, null)
+            assertEquals("", accepted.entryId)
+            assertEquals("CREATE_FREE_CONVERSATION_WITH_MESSAGE", db.dao().pendingOutbox().single().operationType)
+            assertNull(db.dao().entry(accepted.entryId))
+            product.ensureR4NativeConversation(external)
+            assertEquals(accepted.conversationId, server.conversationCreates.single()["conversation_id"]!!.jsonPrimitive.content)
+            assertFalse(server.conversationCreates.single().containsKey("entry_id"))
+            assertTrue(server.requests.isEmpty())
+        } } finally { db.close(); credentials.clear(provider); server.close() }
+    }
     private fun waitText(text: String) = compose.waitUntil(30_000) {
         compose.onAllNodesWithText(text).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
     }
@@ -96,6 +145,7 @@ class P14R4EntryInstrumentedTest {
         private val socket = ServerSocket(0, 20, java.net.InetAddress.getByName("127.0.0.1"))
         val url = "http://127.0.0.1:${socket.localPort}/v1"
         val requests = CopyOnWriteArrayList<JsonObject>()
+        val conversationCreates = CopyOnWriteArrayList<JsonObject>()
         @Volatile var conflict = false
         @Volatile var body = "合成正文"
         @Volatile private var title = "合成记录"
@@ -109,6 +159,11 @@ class P14R4EntryInstrumentedTest {
             put("tags", JsonArray(emptyList())); put("subtasks", JsonArray(emptyList())); put("attachments", JsonArray(emptyList()))
         }.toString()
         @Synchronized private fun response(method: String, path: String, payload: String): Pair<Int, String> {
+            if (method == "POST" && path == "/v1/conversations") {
+                val create = Json.parseToJsonElement(payload).jsonObject
+                conversationCreates.add(create)
+                return 200 to buildJsonObject { put("conversation_id", create["conversation_id"]!!); put("entry_id", JsonNull) }.toString()
+            }
             if (method == "GET" && path.substringBefore('?') == "/v1/entries" && r4Failure != null) return r4Failure to "{}"
             if (method == "GET" && path.substringBefore('?') == "/v1/entries") return 200 to """{"items":[${entry()}],"has_more":false,"offset":0,"total":1,"limit":${if (path.contains("limit=1&") || path.endsWith("limit=1")) 1 else 100}}"""
             if (method == "GET" && path == "/v1/entries/synthetic-unbound") return 200 to entry()

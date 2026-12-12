@@ -119,3 +119,49 @@ Additional limits: IO uses a FIFO queue and still rewrites the full atomic file 
 the IO dispatcher. A persistently slow disk can build a backlog. Navigation waits
 for persistence; visible/saveable text is retained on write failure. Abrupt death
 before acknowledgement and end-to-end forced process death remain unverified.
+
+## Native workspace navigation candidate
+
+Confirmed R4 profiles now share `P14WorkspaceTabs` in the real R4 inbox and the
+original ChatPage bottom bar. The inbox's conversation control requests the
+existing RouteActivity / ChatDrawerContent, retaining native conversation paging,
+assistant selection, folders, pinning and settings. Native settings stays native;
+its R4 group is `收集箱（P14）`, using existing provider/pairing configuration,
+existing Profile editor, and the existing WorkManager retry entry point. R4 hides
+the notification row; unknown/legacy profiles retain the original rows and tabs.
+
+Native R4 first-message acceptance now queues
+`CREATE_FREE_CONVERSATION_WITH_MESSAGE`, inserts no Entry, and durably records the
+message/outbox in the existing Room transaction. Deliberate Capture still queues
+Entry creation. Before native OpenAI completion (including regenerate), a free
+conversation must exist with the deterministic conversation identity; the response
+must have `entry_id=null`. The same barrier is used by outbox delivery. Missing
+local acceptance fails closed, rather than allowing the facade to implicitly create
+an Entry. These changes were checked against the pinned M1 candidate contract;
+no AI, message-send or Hermes endpoint was invoked during development validation.
+
+Compatibility adapter: existing Room conversation/outbox `entry_id` columns remain
+non-null, so free conversations store an empty *reference* locally. There is no
+empty Entry row, and the empty reference is never serialized as an Entry ID.
+Native inbox joins exclude unbound conversations naturally. A future explicit
+nullable-schema migration remains preferable to this compatibility representation.
+Cold Entry bootstrap now accepts a null conversation ID; replay parsing accepts a
+null Entry reference without inventing an Entry.
+
+The local core harness now passes 16 tests, including free-vs-capture planning and
+rejecting a bound/mismatched free-conversation response. Added real-Activity
+navigation/settings and Room free-acceptance instrumentation regressions have NOT
+run. Full Android/Compose compilation remains unverified under the previously
+reported dependency restriction. No CI was triggered in this navigation step.
+
+Remaining navigation limits: the drawer uses native local conversation paging;
+R4 server-only conversation inventory and explicit record/free filter chips are
+not integrated. Bound Entry chat restoration and complete multi-device conversation
+projection remain unaccepted. Native AI-client scoped-token administration is not
+implemented; the group opens existing provider/device pairing configuration only.
+The sync row schedules retry but is not a complete live outbox status dashboard.
+UI layout and system-back/task reuse need actual device/emulator verification.
+
+The R4 settings Profile link reuses the existing editor but limits that surface to
+Profile content; legacy list/view and explicit location-capture controls are not
+reintroduced through that link. Old profile behavior is retained.

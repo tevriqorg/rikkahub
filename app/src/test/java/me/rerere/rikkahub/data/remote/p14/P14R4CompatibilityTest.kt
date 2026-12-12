@@ -9,6 +9,19 @@ import java.io.IOException
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class P14R4CompatibilityTest {
+    @Test fun nativeFreeConversationAndCaptureUseDifferentDurableOperations() {
+        assertEquals("CREATE_FREE_CONVERSATION_WITH_MESSAGE", p14ChatOperation(existing = false, confirmedR4 = true, capture = false))
+        assertEquals("CREATE_ENTRY_WITH_MESSAGE", p14ChatOperation(existing = false, confirmedR4 = true, capture = true))
+        assertEquals("CREATE_ENTRY_WITH_MESSAGE", p14ChatOperation(existing = false, confirmedR4 = false, capture = false))
+        assertEquals("SEND_MESSAGE", p14ChatOperation(existing = true, confirmedR4 = true, capture = false))
+    }
+    @Test fun freeConversationBarrierRejectsBoundOrMismatchedIdentity() {
+        fun response(entry: kotlinx.serialization.json.JsonElement, id: String = "free") = kotlinx.serialization.json.JsonObject(mapOf(
+            "entry_id" to entry, "conversation_id" to kotlinx.serialization.json.JsonPrimitive(id)))
+        requireP14FreeConversation("free", response(kotlinx.serialization.json.JsonNull))
+        assertTrue(runCatching { requireP14FreeConversation("free", response(kotlinx.serialization.json.JsonPrimitive("entry"))) }.isFailure)
+        assertTrue(runCatching { requireP14FreeConversation("free", response(kotlinx.serialization.json.JsonNull, "other")) }.isFailure)
+    }
     @Test fun pairingAuthErrorsOfflineAndOldEndpointsNeverGrantCapability() = runTest {
         for (code in listOf(401, 403, 404, 405, 500, 503)) {
             var confirmed = false

@@ -124,6 +124,13 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val errors by vm.errors.collectAsStateWithLifecycle()
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val nativeDrawerRequested by me.rerere.rikkahub.ui.activity.P14NativeDrawerRequest.pending.collectAsStateWithLifecycle()
+    LaunchedEffect(nativeDrawerRequested) {
+        if (nativeDrawerRequested) {
+            drawerState.open()
+            me.rerere.rikkahub.ui.activity.P14NativeDrawerRequest.pending.value = false
+        }
+    }
     val softwareKeyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
 
@@ -403,6 +410,7 @@ private fun ChatPageContent(
             bottomBar = {
                 val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
                 val voiceState by vm.voiceSession.state.collectAsStateWithLifecycle()
+                Column {
                 ChatInput(
                     onStartVoiceMode = onStartVoiceMode,
                     voiceState = voiceState,
@@ -477,6 +485,14 @@ private fun ChatPageContent(
                         showFilesSheet = true
                     },
                 )
+                if (me.rerere.rikkahub.ui.activity.rememberP14R4Workspace()) {
+                    me.rerere.rikkahub.ui.activity.P14WorkspaceTabs(
+                        aiSelected = true,
+                        onInbox = { P14WorkspaceNavigation.openInbox(context) },
+                        onAi = {},
+                    )
+                }
+                }
             },
             containerColor = Color.Transparent,
         ) { innerPadding ->

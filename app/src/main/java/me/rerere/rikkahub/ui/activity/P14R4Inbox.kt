@@ -89,6 +89,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
     Column(Modifier.fillMaxSize().imePadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (item == null) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                TextButton(onClick = { navigate { P14WorkspaceNavigation.openNativeDrawer(context) } }) { Text("≡ 会话") }
                 Text("收集箱", style = MaterialTheme.typography.headlineSmall)
                 TextButton(onClick = { navigate(onLocalRecords) }) { Text("本机记录与草稿") }
             }
@@ -109,8 +110,9 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 TextButton(onClick = { navigate(onCapture) }) { Text("添加记录") }
-                TextButton(onClick = { navigate(onAi) }) { Text("AI") }
+                TextButton(onClick = { navigate { P14WorkspaceNavigation.openNativeSettings(context) } }) { Text("设置") }
             }
+            P14WorkspaceTabs(aiSelected = false, onInbox = {}, onAi = { navigate(onAi) })
         } else {
             TextButton(onClick = { leave() }) { Text("返回收集箱") }
             fun edit(title: String, body: String) {

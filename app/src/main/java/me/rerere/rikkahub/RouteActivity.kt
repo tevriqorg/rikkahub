@@ -224,10 +224,15 @@ class RouteActivity : ComponentActivity() {
         if (intent.action == P14WorkspaceNavigation.ACTION_OPEN_AI) {
             // The global AI shortcut restores a native chat, not a settings page.
             p14ReturnToNativeChat(backStack)
+            if (intent.getBooleanExtra(P14WorkspaceNavigation.EXTRA_OPEN_DRAWER, false)) {
+                me.rerere.rikkahub.ui.activity.P14NativeDrawerRequest.pending.value = true
+                intent.removeExtra(P14WorkspaceNavigation.EXTRA_OPEN_DRAWER)
+            }
             return
         }
         val destination = when (intent.action) {
             P14_ACTION_CONNECTION_SETTINGS -> Screen.SettingProvider
+            P14WorkspaceNavigation.ACTION_OPEN_SETTINGS -> Screen.Setting
             P14WorkspaceNavigation.ACTION_OPEN_HISTORY -> Screen.History
             ACTION_TRANSLATE -> Screen.Translator
             ACTION_MEDIA_CREATION -> {

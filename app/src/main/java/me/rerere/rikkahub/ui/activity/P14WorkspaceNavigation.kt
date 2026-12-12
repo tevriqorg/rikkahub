@@ -9,6 +9,9 @@ import me.rerere.rikkahub.P14_ACTION_CONNECTION_SETTINGS
 internal object P14WorkspaceNavigation {
     const val ACTION_OPEN_INBOX = "me.rerere.rikkahub.action.P14_OPEN_INBOX"
     const val ACTION_OPEN_AI = "me.rerere.rikkahub.action.P14_OPEN_AI_WORKBENCH"
+    const val ACTION_OPEN_SETTINGS = "me.rerere.rikkahub.action.P14_NATIVE_SETTINGS"
+    const val EXTRA_OPEN_DRAWER = "p14_open_native_drawer"
+    const val EXTRA_PROFILE = "p14_open_profile"
     const val ACTION_OPEN_HISTORY = "me.rerere.rikkahub.action.P14_OPEN_HISTORY"
 
     fun inboxIntent(context: Context): Intent =
@@ -26,6 +29,10 @@ internal object P14WorkspaceNavigation {
 
     fun historyIntent(context: Context): Intent =
         aiIntent(context).apply { action = ACTION_OPEN_HISTORY }
+
+    fun openNativeDrawer(context: Context) = context.startActivity(aiIntent(context).putExtra(EXTRA_OPEN_DRAWER, true))
+    fun openNativeSettings(context: Context) = context.startActivity(aiIntent(context).apply { action = ACTION_OPEN_SETTINGS })
+    fun openProfile(context: Context) = context.startActivity(inboxIntent(context).putExtra(EXTRA_PROFILE, true))
 
     fun openHistory(context: Context) = context.startActivity(historyIntent(context))
 

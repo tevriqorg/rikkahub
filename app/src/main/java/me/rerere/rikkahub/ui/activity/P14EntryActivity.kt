@@ -101,10 +101,20 @@ class P14EntryActivity : ComponentActivity() {
                     initialConversationId = intent.getStringExtra(EXTRA_CONVERSATION_ID),
                     externalSessionId = intent.getStringExtra(EXTRA_EXTERNAL_SESSION_ID),
                     notificationId = notificationId,
+                    initialProfile = intent.getBooleanExtra(P14WorkspaceNavigation.EXTRA_PROFILE, false),
                     onBack = { finish() },
                     )
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(P14WorkspaceNavigation.EXTRA_PROFILE, false)) {
+            P14ProfileRequest.pending.value = true
+            intent.removeExtra(P14WorkspaceNavigation.EXTRA_PROFILE)
         }
     }
 
@@ -133,10 +143,12 @@ private fun P14EntryScreen(
     initialConversationId: String?,
     externalSessionId: String?,
     notificationId: String?,
+    initialProfile: Boolean = false,
     onBack: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val r4Profile = rememberP14R4Workspace()
     var conversationId by rememberSaveable { mutableStateOf(initialConversationId) }
     // Keep Inbox's saveable search/filter/tab and LazyListState alive while a detail is shown.
     // Without a retained holder, returning from an Entry re-creates the list at its top.
@@ -148,7 +160,14 @@ private fun P14EntryScreen(
     var sendingContinuation by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
     val profileStore=remember(context) { P14ProfileStore(context) }
-    var profileOpen by remember { mutableStateOf(false) }
+    var profileOpen by remember { mutableStateOf(initialProfile) }
+    val profileRequested by P14ProfileRequest.pending.collectAsState()
+    LaunchedEffect(profileRequested) {
+        if (profileRequested) {
+            profileOpen = true
+            P14ProfileRequest.pending.value = false
+        }
+    }
     var profileYaml by remember { mutableStateOf(profileStore.exportProfile()) }
     var locationEnabled by remember { mutableStateOf(profileStore.locationEnabled()) }
     val recordLocation: () -> Unit = {
@@ -675,13 +694,13 @@ private fun P14EntryScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (conversationId == null) "P14 Entries" else "P14 Entry") },
+                title = { Text(if (profileOpen && r4Profile) "Profile（P14）" else if (conversationId == null) "P14 Entries" else "P14 Entry") },
                 actions = {
                     TextButton(onClick={legacyWorkbench=false;captureOpen=false;profileOpen=false;conversationId=null;status=null}) { Text("收件箱") }
                     if(conversationId != null) TextButton(onClick={conversationId=null;directoryPage=0;refreshContext++}) { Text("All Entries") }
                     else {
                         TextButton(onClick={profileOpen=!profileOpen;profileYaml=profileStore.exportProfile()}) { Text("Profile") }
-                        TextButton(onClick={captureOpen=true}) { Text("Capture") }
+                        if (!r4Profile || !profileOpen) TextButton(onClick={captureOpen=true}) { Text("Capture") }
                     }
                 },
                 navigationIcon = { TextButton(onClick = onBack) { Text("Back") } },
@@ -730,7 +749,7 @@ private fun P14EntryScreen(
                             OutlinedTextField(value=profileYaml,onValueChange={profileYaml=it},modifier=Modifier.fillMaxWidth(),minLines=4,maxLines=12)
                             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                                 Button(onClick={status=runCatching{profileStore.importProfile(profileYaml);locationEnabled=profileStore.locationEnabled();"Profile activated"}.getOrElse{it.message?:"Invalid Profile"}}) {Text("Activate")}
-                                OutlinedButton(onClick={
+                                if (!r4Profile) OutlinedButton(onClick={
                                     if (ContextCompat.checkSelfPermission(context,Manifest.permission.ACCESS_COARSE_LOCATION)==PackageManager.PERMISSION_GRANTED) recordLocation()
                                     else requestLocation.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
                                 },enabled=locationEnabled) {Text("Record Location")}
@@ -739,9 +758,13 @@ private fun P14EntryScreen(
                             profileStore.effectiveCapabilities().forEach { capability ->
                                 Text("${capability.id}: ${capability.state} · ${capability.reason}",style=MaterialTheme.typography.labelSmall)
                             }
-                            Text("Location is off by default. No passive background collection; explicit permission and policy required.",style=MaterialTheme.typography.labelSmall)
+                            if (!r4Profile) Text("Location is off by default. No passive background collection; explicit permission and policy required.",style=MaterialTheme.typography.labelSmall)
                         }
                     }
+                }
+                if (profileOpen && r4Profile) {
+                    item(key="profile-status") { status?.let { Text(it) } }
+                    return@LazyColumn
                 }
                 if(captureOpen) item(key="capture-panel") {
                     ElevatedCard(Modifier.fillMaxWidth()) {
