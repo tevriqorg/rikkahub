@@ -4,6 +4,8 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import android.widget.Toast
@@ -50,6 +52,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.AiMagic
@@ -125,6 +130,26 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { p14PreviewFailed = true }
             finally { p14PreviewSaving = false }
+        }
+    }
+    val p14SettingsLifecycle = LocalLifecycleOwner.current.lifecycle
+    val p14Outbox by produceState<me.rerere.rikkahub.data.remote.p14.P14R4OutboxSummary?>(initialValue = null, p14R4Workspace, p14SettingsLifecycle) {
+        if (!p14R4Workspace) return@produceState
+        p14SettingsLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+          while (isActive) {
+            value = withContext(Dispatchers.IO) {
+                runCatching {
+                    val connection = me.rerere.rikkahub.data.remote.p14.P14RuntimeCredentialStore(context).activeConnection()
+                        ?: return@runCatching null
+                    if (!me.rerere.rikkahub.data.remote.p14.P14R4CapabilityGate.open(context, connection).confirmed()) return@runCatching null
+                    me.rerere.rikkahub.data.remote.p14.p14R4OutboxSummary(
+                        me.rerere.rikkahub.data.remote.p14.P14R4EntryStore.open(context, connection).entries(),
+                        me.rerere.rikkahub.data.remote.p14.P14R4MediaStore.open(context, connection).state(),
+                    )
+                }.getOrNull()
+            }
+            delay(2_000)
+          }
         }
     }
     val settings by vm.settings.collectAsStateWithLifecycle()
@@ -265,6 +290,16 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     )
                     if (p14R4Workspace) {
                         item(
+                            onClick = { P14WorkspaceNavigation.openEntryBucket(context, "archive") },
+                            leadingContent = { CardGroupIcon(HugeIcons.Folder01, containerColor=containerColor, contentColor=contentColor) },
+                            headlineContent = { Text("已归档") },
+                        )
+                        item(
+                            onClick = { P14WorkspaceNavigation.openEntryBucket(context, "trash") },
+                            leadingContent = { CardGroupIcon(HugeIcons.Folder01, containerColor=containerColor, contentColor=contentColor) },
+                            headlineContent = { Text("回收站") },
+                        )
+                        item(
                             onClick = { setP14BodyPreview(!p14BodyPreview) },
                             leadingContent = { CardGroupIcon(HugeIcons.LookTop, containerColor=containerColor, contentColor=contentColor) },
                             headlineContent = { Text("列表正文预览") },
@@ -284,7 +319,19 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                             },
                             leadingContent = { CardGroupIcon(HugeIcons.Settings03, containerColor=containerColor, contentColor=contentColor) },
                             headlineContent = { Text("同步与重试") },
-                            supportingContent = { Text(if (p14SyncQueued) "已安排后台同步；未发送内容保留在本机" else "重试持久 Outbox 中的待发送内容") },
+                            supportingContent = {
+                                Column {
+                                    Text(if (p14SyncQueued) "已安排后台同步；未发送内容保留在本机" else "重试持久 Outbox 中的待发送内容")
+                                    val snapshot = p14Outbox
+                                    if (snapshot == null) Text("R4 本机队列暂时无法读取")
+                                    else {
+                                        Text("R4 待同步：条目 ${snapshot.entries} · 新建 ${snapshot.creates} · 附件 ${snapshot.attachments}")
+                                        Text("冲突 ${snapshot.conflicts} · 等待安全标签支持 ${snapshot.guardedTagsUnavailable}")
+                                        if (snapshot.quickAddDraft) Text("Quick Add 有尚未提交的本机草稿")
+                                        Text("仅统计 R4 本机队列，不含旧版聊天队列")
+                                    }
+                                }
+                            },
                         )
                     }
                     if (!p14R4Workspace) item(

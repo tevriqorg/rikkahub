@@ -12,6 +12,7 @@ internal object P14WorkspaceNavigation {
     const val ACTION_OPEN_SETTINGS = "me.rerere.rikkahub.action.P14_NATIVE_SETTINGS"
     const val EXTRA_OPEN_DRAWER = "p14_open_native_drawer"
     const val EXTRA_PROFILE = "p14_open_profile"
+    const val EXTRA_ENTRY_BUCKET = "p14_entry_bucket"
     const val ACTION_OPEN_HISTORY = "me.rerere.rikkahub.action.P14_OPEN_HISTORY"
 
     fun inboxIntent(context: Context): Intent =
@@ -43,6 +44,10 @@ internal object P14WorkspaceNavigation {
         }
 
     fun openConnectionSettings(context: Context) = context.startActivity(settingsIntent(context))
+    fun openEntryBucket(context: Context, bucket: String) {
+        require(bucket in setOf("inbox", "archive", "trash"))
+        context.startActivity(inboxIntent(context).putExtra(EXTRA_ENTRY_BUCKET, bucket))
+    }
     fun openInbox(context: Context) = context.startActivity(inboxIntent(context))
     fun openAi(context: Context) = context.startActivity(aiIntent(context))
 }

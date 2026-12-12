@@ -126,6 +126,10 @@ class P14R4EntryInstrumentedTest {
             compose.onNodeWithTag("settings-page-list").performScrollToNode(hasText("列表正文预览"))
             compose.onNodeWithText("列表正文预览").performClick()
             compose.waitUntil(10_000) { !P14R4ListPreferences(context).bodyPreview() }
+            stage = "inspect real R4 Outbox snapshot"
+            compose.onNodeWithTag("settings-page-list").performScrollToNode(hasText("同步与重试"))
+            waitText("R4 待同步：条目 0 · 新建 0 · 附件 0")
+            compose.onNodeWithText("仅统计 R4 本机队列，不含旧版聊天队列").assertIsDisplayed()
 
             // ActivityScenario owns Inbox, not the Settings Activity on top of it.
             // Return to its resumed state before close() attempts to finish it.
@@ -240,6 +244,34 @@ class P14R4EntryInstrumentedTest {
             scenario.close(); credentials.clear(provider); server.close()
             preferences.edit().apply { if (oldProfile == null) remove("active_profile") else putString("active_profile", oldProfile) }.commit()
         }
+    }
+
+    @Test fun nativeSettingsArchiveAndTrashLinksReuseInboxScopes() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture()
+        val credentials = P14RuntimeCredentialStore(context)
+        val provider = "r4-settings-scopes-synthetic"
+        credentials.save(provider, server.url, "synthetic-device")
+        credentials.markActive(provider, server.url)
+        val scenario = ActivityScenario.launch<P14EntryActivity>(P14WorkspaceNavigation.inboxIntent(context))
+        try {
+            waitText("合成记录")
+            compose.onNodeWithText("设置").performClick()
+            waitTag("settings-page-list")
+            compose.onNodeWithTag("settings-page-list").performScrollToNode(hasText("已归档"))
+            compose.onNodeWithText("已归档").performClick()
+            waitTag("p14-tab-inbox")
+            waitText("已归档")
+            compose.onNodeWithText("合成记录").assertDoesNotExist()
+            compose.onNodeWithText("设置").performClick()
+            waitTag("settings-page-list")
+            compose.onNodeWithTag("settings-page-list").performScrollToNode(hasText("回收站"))
+            compose.onNodeWithText("回收站").performClick()
+            waitTag("p14-tab-inbox")
+            waitText("回收站")
+            compose.onNodeWithText("合成记录").assertDoesNotExist()
+            assertTrue(server.conversationCreates.isEmpty())
+        } finally { scenario.close(); credentials.clear(provider); server.close() }
     }
 
     private fun waitTag(tag: String) = compose.waitUntil(30_000) {
