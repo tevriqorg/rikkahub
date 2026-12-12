@@ -191,6 +191,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
             }, label = { Text("记录内容") }, modifier = Modifier.fillMaxWidth().weight(1f))
             mediaState?.let { P14R4MediaSection(owner = "draft:${it.draftId}", state = mediaState, remote = emptyList(), enabled = !busy && mediaState != null, compact = keyboardVisible, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia) }
             Button(enabled = !busy && importsPending == 0 && mediaState != null && ((quickText ?: mediaState?.draftText.orEmpty()).isNotBlank() || mediaState?.items.orEmpty().any { it.draftId == mediaState?.draftId && it.wanted }), onClick = {
+                if (busy || importsPending > 0) return@Button
                 busy = true
                 scope.launch {
                     try {
