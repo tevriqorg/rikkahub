@@ -62,13 +62,13 @@ a 409 and Activity recreation. This fixture contains no private server code and
 never calls an AI. Activity recreation alone is not a force-kill acceptance test.
 
 The dedicated workflow `p14r4-android-slice.yml` runs Android JVM tests, builds and
-runs that single emulator test. It does not fetch any private backend repository.
+runs that emulator test class. It does not fetch any private backend repository.
 No workflow uses the new slice as release/signing authority.
 
 CI is blocked: dispatching the existing P14 Debug APK workflow on the feature
 branch returns HTTP 422, `Actions has been disabled for this repository`.
 The new workflow is not discoverable for dispatch before GitHub registers it.
-Cloud verification is being attempted under the user’s explicit exception for this development candidate; no formal CI pass is claimed. The historical governance
+Cloud verification was attempted under the user’s explicit exception for this development candidate; no formal CI pass is claimed. The historical governance
 check also fails on baseline ancestor 2fcf4d8cb095, which lacks a P14-Row trailer;
 new slice commits carry trailers and baseline history is preserved.
 
@@ -82,7 +82,7 @@ The chat binding button is connected but native chat integration is not accepted
 
 P14-Recovery-Rows: S0-LOCAL, S0-RECOVERY, SYNC-REPLAY, RCG3-MUTATIONS, DUR-REMOTE-DB, CAPTURE-001, DELIVERY-001
 P14-Scope-Change: no
-P14-Acceptance-Evidence: Android CI blocked; local isolated M1 contract evidence is reported separately, and does not establish Android acceptance.
+P14-Acceptance-Evidence: 14 core JVM harness tests passed; full Android compile/app JVM/instrumented and formal CI remain unverified. Isolated M1 contract evidence is not Android acceptance.
 
 ## Compatibility review follow-up
 
