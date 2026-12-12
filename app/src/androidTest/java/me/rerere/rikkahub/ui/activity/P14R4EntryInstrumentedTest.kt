@@ -98,20 +98,53 @@ class P14R4EntryInstrumentedTest {
         credentials.save(provider, server.url, "synthetic-device")
         credentials.markActive(provider, server.url)
         val scenario = ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java))
+        var stage = "open Inbox"
+        var primary: Throwable? = null
         try {
             waitText("合成记录")
             compose.onNodeWithTag("p14-tab-inbox").assertIsSelected()
+            stage = "open and dismiss native drawer"
             compose.onNodeWithText("≡ 会话").performClick()
             waitText(context.getString(me.rerere.rikkahub.R.string.chat_page_history))
             compose.onNodeWithText("通知").assertDoesNotExist()
             androidx.test.espresso.Espresso.pressBackUnconditionally()
+            waitTag("p14-tab-ai")
             compose.onNodeWithTag("p14-tab-ai").assertIsSelected()
+
+            stage = "return from native AI to original Inbox"
             compose.onNodeWithTag("p14-tab-inbox").performClick()
             waitText("合成记录")
+            stage = "open native Settings and find P14 group"
             compose.onNodeWithText("设置").performClick()
-            compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("收集箱（P14）"))
+            waitTag("settings-page-list")
+            compose.onNodeWithTag("settings-page-list").performScrollToNode(hasText("收集箱（P14）"))
             compose.onNodeWithText("收集箱（P14）").assertIsDisplayed()
-        } finally { scenario.close(); credentials.clear(provider); server.close() }
+
+            // ActivityScenario owns Inbox, not the Settings Activity on top of it.
+            // Return to its resumed state before close() attempts to finish it.
+            stage = "leave Settings and resume the Inbox scenario"
+            androidx.test.espresso.Espresso.pressBackUnconditionally()
+            waitTag("p14-tab-ai")
+            compose.onNodeWithTag("p14-tab-inbox").performClick()
+            waitText("合成记录")
+            compose.onNodeWithTag("p14-tab-inbox").assertIsSelected()
+        } catch (error: Throwable) {
+            throw AssertionError("P14 native navigation failed at: $stage", error).also { primary = it }
+        } finally {
+            try {
+                scenario.close()
+            } catch (cleanup: Throwable) {
+                val failure = primary
+                if (failure == null) throw cleanup
+                failure.addSuppressed(cleanup)
+            } finally {
+                try { credentials.clear(provider) } finally { server.close() }
+            }
+        }
+    }
+
+    private fun waitTag(tag: String) = compose.waitUntil(30_000) {
+        compose.onAllNodesWithTag(tag).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
     }
 
     @Test fun nativeFreeAcceptanceDoesNotInsertEntryAndCreatesConversationBeforeFacade() {
