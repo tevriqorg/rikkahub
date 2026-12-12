@@ -72,7 +72,7 @@ Cloud verification was attempted under the user’s explicit exception for this 
 check also fails on baseline ancestor 2fcf4d8cb095, which lacks a P14-Row trailer;
 new slice commits carry trailers and baseline history is preserved.
 
-Remaining M2 work: native drawer/settings integration, complete two-tab and
+Remaining M2 work: native drawer/server inventory acceptance, settings status completeness and
 TickTick interaction design, full tag editing/filter UI, archive/trash/subtasks,
 photo/scan/file/voice controls in detail, safe conflict resolution UX, R4 replay/WS
 reducers, complete Quick Add convergence, force-kill and multi-device acceptance.
@@ -148,15 +148,15 @@ nullable-schema migration remains preferable to this compatibility representatio
 Cold Entry bootstrap now accepts a null conversation ID; replay parsing accepts a
 null Entry reference without inventing an Entry.
 
-The local core harness now passes 16 tests, including free-vs-capture planning and
+The local core harness now passes 17 tests, including free-vs-capture planning and
 rejecting a bound/mismatched free-conversation response. Added real-Activity
 navigation/settings and Room free-acceptance instrumentation regressions have NOT
 run. Full Android/Compose compilation remains unverified under the previously
 reported dependency restriction. No CI was triggered in this navigation step.
 
 Remaining navigation limits: the drawer uses native local conversation paging;
-R4 server-only conversation inventory and explicit record/free filter chips are
-not integrated. Bound Entry chat restoration and complete multi-device conversation
+R4 server-only conversation inventory is not integrated. Record/free chips filter
+the existing native paging stream using the local binding or Entry context marker. Bound Entry chat restoration and complete multi-device conversation
 projection remain unaccepted. Native AI-client scoped-token administration is not
 implemented; the group opens existing provider/device pairing configuration only.
 The sync row schedules retry but is not a complete live outbox status dashboard.

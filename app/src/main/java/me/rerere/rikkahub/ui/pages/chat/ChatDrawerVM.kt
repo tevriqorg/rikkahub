@@ -8,6 +8,7 @@ import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import androidx.paging.insertSeparators
 import androidx.paging.map
+import androidx.paging.filter
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -74,11 +75,16 @@ class ChatDrawerVM(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
+    private val _p14Scope = MutableStateFlow("all")
+    val p14Scope = _p14Scope.asStateFlow()
+    fun setP14Scope(scope: String) { require(scope in setOf("all", "entry", "free")); _p14Scope.value = scope }
+    private data class DrawerQuery(val assistantId: Uuid, val folderId: Uuid?, val sortOrder: ConversationSortOrder, val p14Scope: String)
+
     val conversations: Flow<PagingData<ConversationListItem>> =
-        combine(assistantIdFlow, _selectedFolderId, sortOrderFlow) { assistantId, folderId, sortOrder ->
-            Triple(assistantId, folderId, sortOrder)
+        combine(assistantIdFlow, _selectedFolderId, sortOrderFlow, _p14Scope) { assistantId, folderId, sortOrder, scope ->
+            DrawerQuery(assistantId, folderId, sortOrder, scope)
         }
-            .flatMapLatest { (assistantId, folderId, sortOrder) ->
+            .flatMapLatest { (assistantId, folderId, sortOrder, scope) ->
                 val paging = if (folderId == null) {
                     conversationRepo.getUnfiledConversationsOfAssistantPaging(assistantId, sortOrder)
                 } else {
@@ -86,6 +92,16 @@ class ChatDrawerVM(
                 }
                 paging.map { pagingData ->
                     pagingData
+                        .filter { conversation ->
+                            if (scope == "all") true else {
+                                val binding = me.rerere.rikkahub.data.remote.p14.P14ProductDatabase.get(context).dao().conversationByLocalId(conversation.id.toString())
+                                val category = me.rerere.rikkahub.data.remote.p14.p14ConversationCategory(
+                                    binding?.entryId,
+                                    conversation.currentMessages.firstOrNull()?.toText()?.startsWith("[P14_ENTRY_CONTEXT:") == true,
+                                )
+                                category == scope
+                            }
+                        }
                         .map { ConversationListItem.Item(it) }
                         .insertSeparators<ConversationListItem.Item, ConversationListItem> { before, after ->
                             when {

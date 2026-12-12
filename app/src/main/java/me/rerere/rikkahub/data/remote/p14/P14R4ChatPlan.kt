@@ -12,3 +12,6 @@ internal fun requireP14FreeConversation(id: String, response: kotlinx.serializat
     require(response["entry_id"] == kotlinx.serialization.json.JsonNull) { "Conversation is not free" }
     require(response["conversation_id"] == kotlinx.serialization.json.JsonPrimitive(id)) { "Conversation identity mismatch" }
 }
+
+internal fun p14ConversationCategory(entryReference: String?, hasNativeEntryMarker: Boolean): String =
+    if (!entryReference.isNullOrBlank() || hasNativeEntryMarker) "entry" else "free"

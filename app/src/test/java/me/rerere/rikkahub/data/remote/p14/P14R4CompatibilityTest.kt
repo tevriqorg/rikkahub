@@ -22,6 +22,12 @@ class P14R4CompatibilityTest {
         assertTrue(runCatching { requireP14FreeConversation("free", response(kotlinx.serialization.json.JsonPrimitive("entry"))) }.isFailure)
         assertTrue(runCatching { requireP14FreeConversation("free", response(kotlinx.serialization.json.JsonNull, "other")) }.isFailure)
     }
+    @Test fun drawerCategoriesUseActualBindingOrNativeEntryContext() {
+        assertEquals("entry", p14ConversationCategory("entry-id", false))
+        assertEquals("entry", p14ConversationCategory(null, true))
+        assertEquals("free", p14ConversationCategory("", false))
+        assertEquals("free", p14ConversationCategory(null, false))
+    }
     @Test fun pairingAuthErrorsOfflineAndOldEndpointsNeverGrantCapability() = runTest {
         for (code in listOf(401, 403, 404, 405, 500, 503)) {
             var confirmed = false

@@ -123,6 +123,9 @@ fun ChatDrawerContent(
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
 
     val conversations = drawerVm.conversations.collectAsLazyPagingItems()
+    val p14Workspace = me.rerere.rikkahub.ui.activity.rememberP14R4Workspace()
+    val p14Scope by drawerVm.p14Scope.collectAsStateWithLifecycle()
+    LaunchedEffect(p14Workspace) { if (!p14Workspace) drawerVm.setP14Scope("all") }
     val folders by drawerVm.folders.collectAsStateWithLifecycle()
     val selectedFolderId by drawerVm.selectedFolderId.collectAsStateWithLifecycle()
     val memoryDreaming by drawerVm.memoryDreaming.collectAsStateWithLifecycle()
@@ -188,7 +191,7 @@ fun ChatDrawerContent(
                     }
                 },
                 onNotifications = { context.startActivity(Intent(context, P14InboxActivity::class.java)) },
-                showNotifications = !me.rerere.rikkahub.ui.activity.rememberP14R4Workspace(),
+                showNotifications = !p14Workspace,
             )
 
             BackupReminderCard(
@@ -229,6 +232,14 @@ fun ChatDrawerContent(
                 )
             }
 
+            if (p14Workspace) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                listOf("all" to "全部对话", "entry" to "记录", "free" to "自由").forEach { (id, label) ->
+                    TextButton(onClick = {
+                        drawerVm.setP14Scope(id)
+                        scope.launch { conversationListState.scrollToItem(0) }
+                    }) { Text((if (p14Scope == id) "✓ " else "") + label) }
+                }
+            }
             ConversationList(
                 current = current,
                 conversations = conversations,
