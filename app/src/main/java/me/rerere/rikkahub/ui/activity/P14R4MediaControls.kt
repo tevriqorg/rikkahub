@@ -30,7 +30,7 @@ import java.util.UUID
 
 /** System photo/file pickers, system camera scan and native AAC/m4a. No conversation required. */
 @Composable
-internal fun P14R4MediaControls(owner: String, enabled: Boolean, compact: Boolean = false, onSource: (Uri, String, Long?, String) -> Unit, onError: (String) -> Unit) {
+internal fun P14R4MediaControls(owner: String, enabled: Boolean, compact: Boolean = false, requestVoice: Boolean = false, onVoiceRequestConsumed: () -> Unit = {}, onSource: (Uri, String, Long?, String) -> Unit, onError: (String) -> Unit) {
     val context = LocalContext.current
     var photoOwner by rememberSaveable { mutableStateOf(owner) }
     var fileOwner by rememberSaveable { mutableStateOf(owner) }
@@ -84,6 +84,17 @@ internal fun P14R4MediaControls(owner: String, enabled: Boolean, compact: Boolea
             recordingPath = null
         } else onError("录音未完成；本机源文件仍保留")
     }
+    LaunchedEffect(requestVoice, enabled, owner) {
+        if (requestVoice && enabled) {
+            onVoiceRequestConsumed()
+            if (!profile.captureEnabled("voice")) onError("录音入口已在 Profile 中关闭")
+            else if (recorder == null) {
+                voiceOwner = owner
+                if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startRecording()
+                else microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
     // Finalize before backgrounding or disposal; no background microphone service is started.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle) {
@@ -100,7 +111,7 @@ internal fun P14R4MediaControls(owner: String, enabled: Boolean, compact: Boolea
                 else cameraPermission.launch(Manifest.permission.CAMERA)
             }) { Text("扫描") }
             TextButton(enabled = enabled && profile.captureEnabled("file"), onClick = { fileOwner = owner; runCatching { file.launch(arrayOf("*/*")) }.onFailure { onError("没有可用的系统文件选择器") } }) { Text("文件") }
-            TextButton(enabled = enabled && (recorder != null || profile.captureEnabled("voice")), onClick = {
+            TextButton(enabled = recorder != null || (enabled && profile.captureEnabled("voice")), onClick = {
                 if (recorder == null) voiceOwner = owner
                 if (recorder != null) stopRecording()
                 else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startRecording()
@@ -120,10 +131,11 @@ internal fun openP14R4LocalMedia(context: android.content.Context, file: File, m
 @Composable
 internal fun P14R4MediaSection(
     owner: String, state: P14R4MediaState?, remote: List<P14R4Attachment>, enabled: Boolean, compact: Boolean,
+    requestVoice: Boolean = false, onVoiceRequestConsumed: () -> Unit = {},
     onSource: (Uri, String, Long?, String) -> Unit, onError: (String) -> Unit,
     onOpen: (String, String?, String) -> Unit, onRemove: (String?, String, P14R4Attachment?) -> Unit,
 ) {
-    P14R4MediaControls(owner = owner, enabled = enabled, compact = compact, onSource = onSource, onError = onError)
+    P14R4MediaControls(owner = owner, enabled = enabled, compact = compact, requestVoice = requestVoice, onVoiceRequestConsumed = onVoiceRequestConsumed, onSource = onSource, onError = onError)
     val locals = state?.items.orEmpty().filter {
         (if (owner.startsWith("draft:")) it.draftId == owner.removePrefix("draft:") else it.entryId == owner) &&
             it.phase != "REMOVED" && (it.wanted || it.phase == "BOUND")

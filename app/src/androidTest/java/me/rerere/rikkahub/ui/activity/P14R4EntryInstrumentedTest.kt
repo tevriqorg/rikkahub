@@ -158,6 +158,90 @@ class P14R4EntryInstrumentedTest {
         }
     }
 
+    @Test fun actualInboxSwipesAndLongPressUseDurableEntryMutations() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture()
+        val credentials = P14RuntimeCredentialStore(context)
+        val provider = "r4-gestures-synthetic"
+        credentials.save(provider, server.url, "synthetic-device")
+        credentials.markActive(provider, server.url)
+        val scenario = ActivityScenario.launch<P14EntryActivity>(P14WorkspaceNavigation.inboxIntent(context))
+        try {
+            waitTag("p14-r4-row-synthetic-unbound")
+            compose.onNodeWithTag("p14-r4-row-synthetic-unbound").performTouchInput { swipeRight() }
+            compose.waitUntil(30_000) { server.pinned }
+            // Left swipe opens actions, it never silently trashes the row.
+            compose.onNodeWithTag("p14-r4-row-synthetic-unbound").performTouchInput { swipeLeft() }
+            waitText("打标签")
+            assertFalse(server.trashed)
+            androidx.test.espresso.Espresso.pressBackUnconditionally()
+            compose.onNodeWithTag("p14-r4-row-synthetic-unbound").performTouchInput { longClick() }
+            waitText("已选 1 项")
+            compose.onNodeWithText("批量完成").performClick()
+            compose.waitUntil(30_000) { server.completed }
+            waitTag("p14-r4-row-synthetic-unbound")
+            compose.onNodeWithTag("p14-r4-row-synthetic-unbound").performTouchInput { longClick() }
+            waitText("已选 1 项")
+            compose.onNodeWithText("批量归档").performClick()
+            compose.waitUntil(30_000) { server.archived }
+            assertFalse(server.trashed)
+            assertTrue(server.requests.all { it["client_operation_id"]?.jsonPrimitive?.content?.isNotBlank() == true })
+            assertTrue(server.conversationCreates.isEmpty())
+        } finally { scenario.close(); credentials.clear(provider); server.close() }
+    }
+
+    @Test fun actualEntryDatePickerQuietlyPersistsAndClearsDeadline() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture()
+        val credentials = P14RuntimeCredentialStore(context)
+        val provider = "r4-date-synthetic"
+        credentials.save(provider, server.url, "synthetic-device")
+        credentials.markActive(provider, server.url)
+        val scenario = ActivityScenario.launch<P14EntryActivity>(P14WorkspaceNavigation.inboxIntent(context))
+        try {
+            waitText("合成记录")
+            compose.onNodeWithText("合成记录").performClick()
+            waitText("添加截止日期")
+            compose.onNodeWithText("添加截止日期").performClick()
+            androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withId(android.R.id.button1))
+                .perform(androidx.test.espresso.action.ViewActions.click())
+            compose.waitUntil(30_000) { server.dueAt != null }
+            val savedDate = server.dueAt
+            scenario.recreate()
+            waitText("清除截止日期")
+            assertEquals(savedDate, server.dueAt)
+            compose.onNodeWithText("清除截止日期").performClick()
+            compose.waitUntil(30_000) { server.dueAt == null }
+            waitText("添加截止日期")
+            assertTrue(server.requests.any { it["clear_due_at"]?.jsonPrimitive?.boolean == true })
+            assertTrue(server.conversationCreates.isEmpty())
+        } finally { scenario.close(); credentials.clear(provider); server.close() }
+    }
+
+    @Test fun longPressAddUsesVoiceEntryAndRespectsDisabledProfile() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val preferences = context.getSharedPreferences("p14-native-profile", android.content.Context.MODE_PRIVATE)
+        val oldProfile = preferences.getString("active_profile", null)
+        val profile = me.rerere.rikkahub.data.remote.p14.P14ProfileStore(context).exportProfile()
+        preferences.edit().putString("active_profile", profile.replace("voice: {enabled: true}", "voice: {enabled: false}")).commit()
+        val server = Fixture()
+        val credentials = P14RuntimeCredentialStore(context)
+        val provider = "r4-voice-entry-synthetic"
+        credentials.save(provider, server.url, "synthetic-device")
+        credentials.markActive(provider, server.url)
+        val scenario = ActivityScenario.launch<P14EntryActivity>(P14WorkspaceNavigation.inboxIntent(context))
+        try {
+            waitTag("p14-r4-add")
+            compose.onNodeWithTag("p14-r4-add").performTouchInput { longClick() }
+            waitText("Quick Add")
+            waitText("录音入口已在 Profile 中关闭")
+            assertTrue(server.conversationCreates.isEmpty())
+        } finally {
+            scenario.close(); credentials.clear(provider); server.close()
+            preferences.edit().apply { if (oldProfile == null) remove("active_profile") else putString("active_profile", oldProfile) }.commit()
+        }
+    }
+
     private fun waitTag(tag: String) = compose.waitUntil(30_000) {
         compose.onAllNodesWithTag(tag).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
     }
@@ -301,13 +385,19 @@ class P14R4EntryInstrumentedTest {
         @Volatile var conflict = false
         @Volatile var body = "合成正文"
         @Volatile private var title = "合成记录"
+        @Volatile var completed = false
+        @Volatile var pinned = false
+        @Volatile var archived = false
+        @Volatile var trashed = false
+        @Volatile var dueAt: String? = null
         @Volatile private var version = "2026-12-12T04:00:00.123456Z"
         @Volatile private var open = true
         init { thread(isDaemon = true) { while (open) try { val client = socket.accept(); thread(isDaemon = true) { client.use(::handle) } } catch (_: Exception) { } } }
         private fun entry() = buildJsonObject {
             put("entry_id", "synthetic-unbound"); put("title", title); put("body_text", body)
             put("updated_at", version); put("conversation_id", JsonNull)
-            put("completed", false); put("pinned", false); put("archived", false); put("trashed", false)
+            put("due_at", dueAt?.let(::JsonPrimitive) ?: JsonNull)
+            put("completed", completed); put("pinned", pinned); put("archived", archived); put("trashed", trashed)
             put("tags", if (withGuardedTags) JsonArray(
                 listOf(buildJsonObject { put("name", "合成"); put("source", "ai") }) +
                     acceptedManualTags.map { tag -> buildJsonObject { put("name", tag); put("source", "manual") } },
@@ -356,9 +446,16 @@ class P14R4EntryInstrumentedTest {
                 val patch = Json.parseToJsonElement(payload).jsonObject
                 requests.add(patch)
                 if (conflict) return 409 to "{}"
-                title = patch["title"]!!.jsonPrimitive.content
-                body = patch["body_text"]!!.jsonPrimitive.content
-                version = "2026-12-12T05:00:00.123457Z"
+                if (patch["expected_updated_at"]?.jsonPrimitive?.content != version) return 409 to "{}"
+                patch["title"]?.jsonPrimitive?.content?.let { title = it }
+                patch["body_text"]?.jsonPrimitive?.content?.let { body = it }
+                patch["completed"]?.jsonPrimitive?.boolean?.let { completed = it }
+                patch["pinned"]?.jsonPrimitive?.boolean?.let { pinned = it }
+                patch["archived"]?.jsonPrimitive?.boolean?.let { archived = it }
+                patch["trashed"]?.jsonPrimitive?.boolean?.let { trashed = it }
+                if (patch["clear_due_at"]?.jsonPrimitive?.boolean == true) dueAt = null
+                else patch["due_at"]?.jsonPrimitive?.contentOrNull?.let { dueAt = it }
+                version = java.time.Instant.parse(version).plusNanos(1000).toString()
                 return 200 to entry()
             }
             return 404 to "{}"

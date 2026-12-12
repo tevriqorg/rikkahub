@@ -5,9 +5,9 @@ This is a source audit, not Android runtime acceptance.
 
 | Requirement | Baseline implementation | Remaining acceptance |
 | --- | --- | --- |
-| Right swipe pin / left swipe tag, archive, trash | Detail menu supports these mutations; list rows only click | List gestures missing |
-| Long press multi-select | No list selection state | Missing |
-| FAB short Quick Add / long voice | Text Quick Add entry; four media controls in editor | FAB and long press voice missing |
+| Right swipe pin / left swipe tag, archive, trash | Added right-swipe pin and left-swipe quick menu using existing durable detail mutations | New Activity regression unrun |
+| Long press multi-select | Added long press selection + batch complete/archive/soft trash | New Activity regression unrun; batch items persist independently |
+| FAB short Quick Add / long voice | Added lower-right add surface short Quick Add / long press existing AAC recording flow | Profile-disabled entry regression unrun; physical microphone unverified |
 | Detail due date and quiet save | Title/body durable quiet save; date absent from Android DTO/store | Date model, outbox and editor missing |
 | Image lightbox / audio playback / remove | `P14R4Inbox.openMedia`, image Dialog and durable media removal | Device/runtime media acceptance still required |
 | Native drawer all / Entry / free filters | Native drawer exposes R4 scope filters | Remote continuation handled separately; local pin and assistant picker retained |
@@ -20,3 +20,7 @@ The preview setting stores only a Boolean, never content or credentials. Writes 
 Regression extends the actual paired inbox → native drawer → native settings → inbox Activity test. It toggles preview off, verifies hidden list body after Activity recreation, and then opens the detail to verify the source body remains available. This new test has not been run or compiled locally; previous baseline results do not validate it.
 
 Drift check: no priority, fixed classification, view selector, explicit detail save, version controls, summaries or notifications added. No server routes, Room schema, credentials, signing or publication changes. This slice stops for integrated review before another major interaction task.
+
+Follow-up interaction slice adds a neutral completion checkbox to actual list rows. Swipes reset instead of deleting the row; left swipe opens explicit tag/archive/trash choices. Trash/conflicted rows disable organizing gestures. Batch persistence is per Entry through the existing FIFO writer; partial failure keeps selection with a warning, and each network operation retains its original optimistic-lock and idempotency behavior. The long press voice request is consumed once, uses Profile/Android permission gates and the existing AAC/m4a source importer, and never creates a conversation. Stopping an active recording remains possible if the editor becomes disabled. Trash disables attachment mutations as well as text edits.
+
+Executed: isolated JVM harness compiled actual R4 data sources and ran `P14R4EntrySelectionTest`: **3 passed**, zero skips/failures. Evidence on Cloud: `/workspace/p14r4-evidence/interactions-core.log` and `interactions-core/build/test-results/test/TEST-me.rerere.rikkahub.data.remote.p14.P14R4EntrySelectionTest.xml`. This harness excludes Compose/Activity code. Added but unrun Activity tests cover right/left swipes, long press batch actions, Profile-disabled long press voice, and native date selection/clear (date control integration belongs to the parallel date slice). No full Android compile, emulator or physical microphone acceptance is claimed for these new interactions.
