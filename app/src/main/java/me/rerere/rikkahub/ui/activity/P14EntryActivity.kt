@@ -455,7 +455,14 @@ private fun P14EntryScreen(
             return
         }
         if (conversationId == null) {
-            val r4Connection = remember { P14RuntimeCredentialStore(context).activeConnection() }
+            var r4Connection by remember { mutableStateOf<P14RuntimeConnection?>(null) }
+            val r4Lifecycle = LocalLifecycleOwner.current.lifecycle
+            LaunchedEffect(r4Lifecycle) {
+                r4Lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    r4Connection = withContext(Dispatchers.IO) { P14RuntimeCredentialStore(context).activeConnection() }
+                    kotlinx.coroutines.awaitCancellation()
+                }
+            }
             var r4Supported by remember(r4Connection) { mutableStateOf(false) }
             LaunchedEffect(r4Connection) {
                 r4Supported = withContext(Dispatchers.IO) {
@@ -467,9 +474,10 @@ private fun P14EntryScreen(
                     } ?: false
                 }
             }
-            if (r4Connection != null && r4Supported) {
+            val confirmedR4Connection = r4Connection
+            if (confirmedR4Connection != null && r4Supported) {
                 P14R4Inbox(
-                    connection = r4Connection,
+                    connection = confirmedR4Connection,
                     onCapture = { captureOpen = true },
                     onChat = { conversationId = it; input = ""; chatActive = true },
                     onAi = { P14WorkspaceNavigation.openAi(context) },

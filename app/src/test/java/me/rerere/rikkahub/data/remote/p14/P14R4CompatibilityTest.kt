@@ -7,6 +7,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class P14R4CompatibilityTest {
     @Test fun pairingAuthErrorsOfflineAndOldEndpointsNeverGrantCapability() = runTest {
         for (code in listOf(401, 403, 404, 405, 500, 503)) {

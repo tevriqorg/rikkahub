@@ -1,6 +1,6 @@
 # R4 Android Entry editing slice
 
-Status: implementation candidate; Android build and emulator acceptance have not run.
+Status: implementation candidate; R4 core JVM harness passes, complete Android build and emulator acceptance remain blocked.
 
 Authority readback: P14-Entry #62; design PR #60 at
 ab15b087e83f9d185e6fd6a58acaaeabc1d31351: PROJECT, HANDOFF,
@@ -83,3 +83,39 @@ The chat binding button is connected but native chat integration is not accepted
 P14-Recovery-Rows: S0-LOCAL, S0-RECOVERY, SYNC-REPLAY, RCG3-MUTATIONS, DUR-REMOTE-DB, CAPTURE-001, DELIVERY-001
 P14-Scope-Change: no
 P14-Acceptance-Evidence: Android CI blocked; local isolated M1 contract evidence is reported separately, and does not establish Android acceptance.
+
+## Compatibility review follow-up
+
+Unknown paired endpoints retain the old inbox. The current connection is reread
+on lifecycle start, so returning from native pairing/settings does not keep an old
+connection captured by `remember`. Endpoint/provider/credential-specific evidence
+is required; valid cached evidence preserves the R4 offline path. Device bearer
+HTTPS requirements remain unchanged. Optional R4 delivery runs after the complete
+legacy replay/outbox pass, and retryable R4 work participates in the existing
+WorkManager pending-work check so failure isolation does not lose retry scheduling.
+
+Cloud verification was explicitly authorized for this development candidate only.
+A separate local JVM harness compiled the actual R4 data files from
+this branch, plus a minimal connection carrier, against the branch's Kotlin,
+serialization, coroutine and OkHttp versions and an Android platform jar. All
+14 tests in P14R4EntryApiTest, P14R4EntryStoreTest and P14R4CompatibilityTest passed.
+This verifies those core components only: it does not compile P14EntryActivity,
+Compose integration, the full app or the Android test APK.
+
+Full app Gradle tasks attempted: :app:compileDebugKotlin and
+:app:testDebugUnitTest --tests me.rerere.rikkahub.data.remote.p14.*.
+The Cloud initially had only a Java runtime. User-owned JDK/SDK/Gradle tools,
+existing system proxy/trust store, isolated caches, pnpm dependencies and the
+pinned public submodule were prepared without changing project build rules.
+The NDK prerequisite was installed. Full online build did not complete; JitPack
+is denied by the environment proxy (CONNECT 403). The follow-up offline build
+failed resolving uncached debug runtime dependencies. No dependency versions were
+changed or access restrictions bypassed. No full Android compile/JVM pass is
+claimed. No emulator is installed and /dev/kvm is absent; instrumented tests have
+not run. Read-only Actions permissions query returned HTTP 403 (resource not
+accessible by integration); no quota diagnosis or setting change is claimed.
+
+Additional limits: IO uses a FIFO queue and still rewrites the full atomic file on
+the IO dispatcher. A persistently slow disk can build a backlog. Navigation waits
+for persistence; visible/saveable text is retained on write failure. Abrupt death
+before acknowledgement and end-to-end forced process death remain unverified.
