@@ -18,6 +18,8 @@ import me.rerere.rikkahub.data.remote.p14.P14R4CapabilityGate
 import me.rerere.rikkahub.data.remote.p14.P14RuntimeCredentialStore
 
 internal object P14NativeDrawerRequest { val pending = MutableStateFlow(false) }
+internal object P14EntryBucketRequest { val pending = MutableStateFlow<String?>(null) }
+
 internal object P14ProfileRequest { val pending = MutableStateFlow(false) }
 
 /** Only positively confirmed R4 profiles change the native workspace surfaces. */

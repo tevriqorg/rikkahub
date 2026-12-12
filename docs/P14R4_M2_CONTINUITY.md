@@ -64,3 +64,27 @@ race the read. Preferences and Room/native projections are separate durable stor
 process death between commits requires retry. Previously adopted conversations accept offline turns using their durable endpoint/provider
 binding and exact Room identity. Fresh capability proof is required before outbox transmission
 and generation; unavailable/revoked/old endpoints leave the accepted turn pending for retry. No Hermes, production endpoint or real sensor was used.
+
+## Native same-conversation continuation
+
+The Entry action and server-only drawer history now offer native continuation.
+Adoption requires an authenticated endpoint response with an explicit resume
+capability marker and the exact requested conversation ID plus nullable Entry
+binding. Unsupported, unauthorized and mismatched responses leave Room untouched.
+Complete validated text history is projected in chronological order into the
+existing native conversation; existing native branches and local turns remain.
+Repeated adoption is serialized and message identity collisions fail closed.
+
+Local acceptance for previously adopted conversations uses an endpoint/provider
+scoped durable binding, keeps the true server conversation ID and queues offline
+turns. Transmission and generation recheck endpoint capability. Adopted generation
+omits the legacy session header so an older endpoint cannot hash the local UUID
+into a different conversation. Original local/legacy chat continues its existing
+route. Server final responses remain authoritative through the existing stream.
+
+Limits: historical attachment parts are not projected into native message nodes;
+reply/edit targeting of historical non-UUID IDs is not mapped. Message history
+still uses its existing offset API; duplicate IDs abort adoption rather than
+silently returning a partial history. Concurrent history changes, process death
+between native/Room/preference writes, full dual-client native generation and
+real device acceptance remain open. This candidate is not M2 completion.

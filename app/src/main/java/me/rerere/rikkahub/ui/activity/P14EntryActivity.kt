@@ -102,6 +102,7 @@ class P14EntryActivity : ComponentActivity() {
                     externalSessionId = intent.getStringExtra(EXTRA_EXTERNAL_SESSION_ID),
                     notificationId = notificationId,
                     initialProfile = intent.getBooleanExtra(P14WorkspaceNavigation.EXTRA_PROFILE, false),
+                    initialBucket = intent.getStringExtra(P14WorkspaceNavigation.EXTRA_ENTRY_BUCKET),
                     onBack = { finish() },
                     )
                 }
@@ -112,6 +113,12 @@ class P14EntryActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        intent.getStringExtra(P14WorkspaceNavigation.EXTRA_ENTRY_BUCKET)?.takeIf {
+            it in setOf("inbox", "archive", "trash")
+        }?.let {
+            P14EntryBucketRequest.pending.value = it
+            intent.removeExtra(P14WorkspaceNavigation.EXTRA_ENTRY_BUCKET)
+        }
         if (intent.getBooleanExtra(P14WorkspaceNavigation.EXTRA_PROFILE, false)) {
             P14ProfileRequest.pending.value = true
             intent.removeExtra(P14WorkspaceNavigation.EXTRA_PROFILE)
@@ -144,6 +151,7 @@ private fun P14EntryScreen(
     externalSessionId: String?,
     notificationId: String?,
     initialProfile: Boolean = false,
+    initialBucket: String? = null,
     onBack: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -497,6 +505,7 @@ private fun P14EntryScreen(
             if (confirmedR4Connection != null && r4Supported) {
                 P14R4Inbox(
                     connection = confirmedR4Connection,
+                    initialBucket = initialBucket,
                     onChat = { serverId ->
                         scope.launch {
                             try {

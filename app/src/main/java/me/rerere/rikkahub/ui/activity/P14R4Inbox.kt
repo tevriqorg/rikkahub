@@ -33,7 +33,7 @@ import coil3.compose.AsyncImage
 
 /** R4 vertical slice at the existing P14 inbox entry point; old Capture and native chat remain shared. */
 @Composable
-internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Unit, onAi: () -> Unit, onLocalRecords: () -> Unit, onBack: () -> Unit) {
+internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Unit, onAi: () -> Unit, onLocalRecords: () -> Unit, onBack: () -> Unit, initialBucket: String? = null) {
     val context = LocalContext.current
     val bodyPreview by rememberP14R4BodyPreview()
     val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -59,7 +59,8 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
     var unsavedBody by rememberSaveable { mutableStateOf("") }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var tag by rememberSaveable { mutableStateOf<String?>(null) }
-    var bucket by rememberSaveable { mutableStateOf("inbox") }
+    var bucket by rememberSaveable { mutableStateOf(initialBucket?.takeIf { it in setOf("inbox", "archive", "trash") } ?: "inbox") }
+    val bucketRequest by P14EntryBucketRequest.pending.collectAsState()
     var listMenu by remember { mutableStateOf(false) }
     var entryMenu by remember { mutableStateOf(false) }
     var subtaskDialog by rememberSaveable { mutableStateOf(false) }
@@ -192,7 +193,32 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
             finally { rows = withContext(Dispatchers.IO) { store.entries() }; busy = false }
         }
     }
+    fun updateDueDate(id: String, due: String?) {
+        // A result from the system picker must not be dropped because a sync is in progress.
+        val completion = writer.submit {
+            store.editDueDate(id, due)
+            P14RemoteWork.enqueue(context)
+        }
+        scope.launch {
+            try {
+                completion.await()
+                rows = withContext(Dispatchers.IO) { store.entries() }
+                sync()
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { status = "未能保存截止日期，请重试" }
+        }
+    }
     fun leave() { navigate { selected = null; subtaskDialog = false; tagDialog = false; newSubtask = "" } }
+    LaunchedEffect(bucketRequest, busy) {
+        val requested = bucketRequest ?: return@LaunchedEffect
+        if (!busy && requested in setOf("inbox", "archive", "trash")) navigate {
+            selected = null
+            selection = emptyList()
+            tag = null
+            bucket = requested
+            P14EntryBucketRequest.pending.value = null
+        }
+    }
     fun importMedia(uri: Uri, kind: String, duration: Long?, owner: String) {
         importsPending++
         val completion = writer.submit {
@@ -489,6 +515,9 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
                 }
             }
             OutlinedTextField(enabled = !busy && !item.trashed, value = item.draftTitle, onValueChange = { edit(it, item.draftBody) }, label = { Text("标题") }, modifier = Modifier.fillMaxWidth())
+            P14R4DueDateControl(item.dueAt, !busy && !item.conflict && !item.trashed) { due ->
+                updateDueDate(item.server.id, due)
+            }
             OutlinedTextField(enabled = !busy && !item.trashed, value = item.draftBody, onValueChange = { edit(item.draftTitle, it) }, label = { Text("正文") }, modifier = Modifier.fillMaxWidth().weight(1f))
             P14R4MediaSection(owner = item.server.id, state = mediaState, remote = item.server.attachments, enabled = !busy && mediaState != null && !item.trashed, compact = keyboardVisible, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia)
             if (item.effectiveTags.isNotEmpty()) Text(item.effectiveTags.joinToString(" ") { "#${it.name}" })

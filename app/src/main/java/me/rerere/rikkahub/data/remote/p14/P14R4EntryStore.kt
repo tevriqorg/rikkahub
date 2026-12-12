@@ -117,8 +117,19 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
     }
     fun update(id: String, transform: (P14R4LocalEntry) -> P14R4LocalEntry) = change { rows ->
         rows.map { if (it.server.id == id && !it.conflict) transform(it).also { changed ->
+            require(!it.trashed || changed.dueAt == it.dueAt) { "Restore this Entry before editing its due date" }
             changed.dueAt?.let { due -> java.time.OffsetDateTime.parse(due) }
         } else it }
+    }
+    /** A picker may return after navigation or a network conflict; retain its local draft. */
+    fun editDueDate(id: String, dueAt: String?) = change { rows ->
+        dueAt?.let { java.time.OffsetDateTime.parse(it) }
+        rows.map { row ->
+            if (row.server.id != id) row else {
+                require(!row.trashed) { "Restore this Entry before editing its due date" }
+                row.copy(dueAt = dueAt)
+            }
+        }
     }
     /** Pending payload is written before I/O and stays immutable until acknowledged. */
     suspend fun flush(send: suspend (String, P14R4EntryPatch) -> P14R4Entry) = networkLock.withLock {

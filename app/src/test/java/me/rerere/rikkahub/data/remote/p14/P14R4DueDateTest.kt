@@ -108,4 +108,32 @@ class P14R4DueDateTest {
         assertTrue(payloads.all { it.contains(version) })
     }
 
+    @Test fun latePickerResultCannotEditAnEntryMovedToTrash() {
+        val disk = Disk(); val store = disk.open()
+        store.ingest(entry())
+        store.update("due-entry") { it.copy(trashed = true) }
+        assertTrue(runCatching { store.update("due-entry") { it.copy(dueAt = due) } }.isFailure)
+        val restored = disk.open().entries().single()
+        assertTrue(restored.trashed)
+        assertNull(restored.dueAt)
+        store.update("due-entry") { it.copy(trashed = false) }
+        store.update("due-entry") { it.copy(dueAt = due) }
+        assertEquals(due, disk.open().entries().single().dueAt)
+    }
+
+    @Test fun pickerReturningAfterConflictPreservesNewDraftWithoutChangingFrozenRequest() = runTest {
+        val disk = Disk(); val store = disk.open()
+        store.ingest(entry())
+        store.editDueDate("due-entry", due)
+        store.flush { _, _ -> throw P14R4HttpFailure(409) }
+        val frozen = store.entries().single().pending
+        val next = "2026-12-27T00:00:00+09:00"
+        store.editDueDate("due-entry", next)
+        val reopened = disk.open().entries().single()
+        assertEquals(next, reopened.dueAt)
+        assertEquals(frozen, reopened.pending)
+        assertTrue(reopened.conflict)
+        disk.open().flush { _, _ -> error("No forced conflict overwrite") }
+    }
+
 }
