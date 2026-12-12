@@ -2,6 +2,7 @@ package me.rerere.rikkahub.ui.activity
 
 import android.content.Intent
 import androidx.compose.ui.test.*
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -97,7 +98,7 @@ class P14R4EntryInstrumentedTest {
         val provider = "r4-navigation-synthetic"
         credentials.save(provider, server.url, "synthetic-device")
         credentials.markActive(provider, server.url)
-        val scenario = ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java))
+        val scenario = ActivityScenario.launch<P14EntryActivity>(P14WorkspaceNavigation.inboxIntent(context))
         var stage = "open Inbox"
         var primary: Throwable? = null
         try {
@@ -246,8 +247,15 @@ class P14R4EntryInstrumentedTest {
             )
             waitText("#合成 #人工")
             server.tagConflict = true
+            compose.waitUntil(30_000) {
+                compose.onAllNodes(hasText("更多") and isEnabled()).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+            }
             compose.onNodeWithText("更多").performClick()
-            compose.onNodeWithText("编辑标签").performClick()
+            compose.waitUntil(30_000) {
+                compose.onAllNodes(hasText("编辑标签") and isEnabled())
+                    .fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+            }
+            compose.onNodeWithText("编辑标签").performSemanticsAction(SemanticsActions.OnClick) { it.invoke() }
             compose.onNodeWithText("手动标签，每行一个").performTextReplacement("本机保留")
             compose.onNodeWithText("应用").performClick()
             waitText("其他设备已修改此记录。本机草稿已保留，未覆盖云端。")
