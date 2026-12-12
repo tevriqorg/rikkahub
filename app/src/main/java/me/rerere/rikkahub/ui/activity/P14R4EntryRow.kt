@@ -20,17 +20,27 @@ internal fun P14R4EntryRow(
 ) {
     var menu by remember(row.server.id) { mutableStateOf(false) }
     val swipe = rememberSwipeToDismissBoxState()
+    val canSwipe = enabled && !selecting && !menu
     LaunchedEffect(swipe.settledValue) {
         when (swipe.settledValue) {
-            SwipeToDismissBoxValue.StartToEnd -> { if (enabled && !selecting) onPin(); swipe.reset() }
-            SwipeToDismissBoxValue.EndToStart -> { if (enabled && !selecting) menu = true; swipe.reset() }
+            SwipeToDismissBoxValue.StartToEnd -> {
+                if (canSwipe) onPin()
+                swipe.snapTo(SwipeToDismissBoxValue.Settled)
+            }
+            SwipeToDismissBoxValue.EndToStart -> {
+                if (canSwipe) menu = true
+                swipe.snapTo(SwipeToDismissBoxValue.Settled)
+            }
             else -> Unit
         }
     }
     SwipeToDismissBox(
         state = swipe,
-        enableDismissFromStartToEnd = enabled && !selecting,
-        enableDismissFromEndToStart = enabled && !selecting,
+        modifier = if (canSwipe && swipe.settledValue == SwipeToDismissBoxValue.Settled)
+            Modifier.testTag("p14-r4-swipe-ready-${row.server.id}") else Modifier,
+        // Keep both anchors stable across optimistic persistence/ack. Removing anchors
+        // during a write retargets the draggable and can swallow the next touch.
+        gesturesEnabled = canSwipe,
         backgroundContent = {
             Row(Modifier.fillMaxSize().padding(horizontal = 20.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text(if (row.pinned) "取消置顶" else "置顶")

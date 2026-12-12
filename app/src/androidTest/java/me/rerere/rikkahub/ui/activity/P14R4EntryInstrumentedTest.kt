@@ -171,20 +171,27 @@ class P14R4EntryInstrumentedTest {
         credentials.markActive(provider, server.url)
         val scenario = ActivityScenario.launch<P14EntryActivity>(P14WorkspaceNavigation.inboxIntent(context))
         try {
-            waitTag("p14-r4-row-synthetic-unbound")
-            compose.onNodeWithTag("p14-r4-row-synthetic-unbound").performTouchInput { swipeRight() }
+            val row = "p14-r4-row-synthetic-unbound"
+            val ready = "p14-r4-swipe-ready-synthetic-unbound"
+            waitTag(ready)
+            compose.onNodeWithTag(row).performTouchInput { swipeRight(startX = width * 0.18f, endX = width * 0.82f) }
             compose.waitUntil(30_000) { server.pinned }
+            // The fixture records receipt before the client has finished its durable update.
+            // Wait for the rendered pin and for the row to re-arm before the next real touch.
+            waitText("↑ 合成记录")
+            waitTag(ready)
             // Left swipe opens actions, it never silently trashes the row.
-            compose.onNodeWithTag("p14-r4-row-synthetic-unbound").performTouchInput { swipeLeft() }
+            compose.onNodeWithTag(row).performTouchInput { swipeLeft(startX = width * 0.82f, endX = width * 0.18f) }
             waitText("打标签")
             assertFalse(server.trashed)
             androidx.test.espresso.Espresso.pressBackUnconditionally()
-            compose.onNodeWithTag("p14-r4-row-synthetic-unbound").performTouchInput { longClick() }
+            waitTag(ready)
+            compose.onNodeWithTag(row).performTouchInput { longClick() }
             waitText("已选 1 项")
             compose.onNodeWithText("批量完成").performClick()
             compose.waitUntil(30_000) { server.completed }
-            waitTag("p14-r4-row-synthetic-unbound")
-            compose.onNodeWithTag("p14-r4-row-synthetic-unbound").performTouchInput { longClick() }
+            waitTag(ready)
+            compose.onNodeWithTag(row).performTouchInput { longClick() }
             waitText("已选 1 项")
             compose.onNodeWithText("批量归档").performClick()
             compose.waitUntil(30_000) { server.archived }
