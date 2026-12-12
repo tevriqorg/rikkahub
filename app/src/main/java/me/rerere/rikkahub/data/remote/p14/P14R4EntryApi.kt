@@ -42,6 +42,7 @@ internal data class P14R4Entry(
     val archived: Boolean = false,
     val trashed: Boolean = false,
     val subtasks: List<P14R4Subtask> = emptyList(),
+    @SerialName("due_at") val dueAt: String? = null,
 )
 @Serializable
 internal data class P14R4Attachment(
@@ -65,8 +66,14 @@ internal data class P14R4EntryPatch(
     val archived: Boolean? = null,
     val trashed: Boolean? = null,
     val subtasks: List<P14R4Subtask>? = null,
+    @SerialName("due_at") val dueAt: String? = null,
+    @SerialName("clear_due_at") val clearDueAt: Boolean = false,
 ) {
-    init { require(operationId.isNotBlank() && expectedUpdatedAt.isNotBlank()) }
+    init {
+        require(operationId.isNotBlank() && expectedUpdatedAt.isNotBlank())
+        require(!clearDueAt || dueAt == null)
+        dueAt?.let { java.time.OffsetDateTime.parse(it) }
+    }
 }
 @Serializable
 internal data class P14R4TagUpdate(

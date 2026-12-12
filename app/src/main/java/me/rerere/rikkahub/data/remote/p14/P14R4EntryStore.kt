@@ -30,6 +30,7 @@ internal data class P14R4LocalEntry(
     val pendingTags: P14R4TagUpdate? = null,
     val tagGuardUnavailable: Boolean = false,
     val deferredServer: P14R4Entry? = null,
+    val dueAt: String? = server.dueAt,
 ) {
     val tagsDirty: Boolean get() = manualTags != server.manualTagNames
     val effectiveTags: List<P14R4Tag> get() =
@@ -37,7 +38,7 @@ internal data class P14R4LocalEntry(
     val dirty: Boolean get() = entryDirty || tagsDirty
     val entryDirty: Boolean get() = draftTitle != server.title || draftBody != server.body ||
         completed != server.completed || pinned != server.pinned || archived != server.archived ||
-        trashed != server.trashed || subtasks != server.subtasks
+        trashed != server.trashed || subtasks != server.subtasks || dueAt != server.dueAt
 }
 
 @Serializable
@@ -115,7 +116,9 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
         rows.map { if (it.server.id == id) it.copy(draftTitle = title, draftBody = body) else it }
     }
     fun update(id: String, transform: (P14R4LocalEntry) -> P14R4LocalEntry) = change { rows ->
-        rows.map { if (it.server.id == id && !it.conflict) transform(it) else it }
+        rows.map { if (it.server.id == id && !it.conflict) transform(it).also { changed ->
+            changed.dueAt?.let { due -> java.time.OffsetDateTime.parse(due) }
+        } else it }
     }
     /** Pending payload is written before I/O and stays immutable until acknowledged. */
     suspend fun flush(send: suspend (String, P14R4EntryPatch) -> P14R4Entry) = networkLock.withLock {
@@ -129,6 +132,8 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
                         archived = it.archived.takeIf { value -> value != it.server.archived },
                         trashed = it.trashed.takeIf { value -> value != it.server.trashed },
                         subtasks = it.subtasks.takeIf { value -> value != it.server.subtasks },
+                        dueAt = it.dueAt.takeIf { value -> value != it.server.dueAt },
+                        clearDueAt = it.dueAt == null && it.server.dueAt != null,
                     ))
                 else it
             } }
@@ -147,6 +152,7 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
                         archived = acknowledge(current.archived, request.archived ?: item.server.archived, response.archived),
                         trashed = acknowledge(current.trashed, request.trashed ?: item.server.trashed, response.trashed),
                         subtasks = acknowledge(current.subtasks, request.subtasks ?: item.server.subtasks, response.subtasks),
+                        dueAt = acknowledge(current.dueAt, if (request.clearDueAt) null else request.dueAt ?: item.server.dueAt, response.dueAt),
                         manualTags = acknowledge(current.manualTags, item.server.manualTagNames, response.manualTagNames),
                     ).let(::settleDeferred)
                 } }
@@ -186,6 +192,7 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
                         archived = acknowledge(current.archived, item.server.archived, response.archived),
                         trashed = acknowledge(current.trashed, item.server.trashed, response.trashed),
                         subtasks = acknowledge(current.subtasks, item.server.subtasks, response.subtasks),
+                        dueAt = acknowledge(current.dueAt, item.server.dueAt, response.dueAt),
                     ).let(::settleDeferred)
                 } }
             } catch (cancelled: CancellationException) { throw cancelled }
