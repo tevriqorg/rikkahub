@@ -12,6 +12,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
@@ -46,6 +49,18 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
     var mediaState by remember(connection) { mutableStateOf<P14R4MediaState?>(null) }
     var quickAdd by rememberSaveable { mutableStateOf(false) }
     var quickVoice by rememberSaveable { mutableStateOf(false) }
+    // Capture/permission feedback belongs to Quick Add, not the polling sync status.
+    var quickCaptureFeedback by rememberSaveable { mutableStateOf<String?>(null) }
+    fun openQuickAdd(voice: Boolean = false) {
+        quickCaptureFeedback = null
+        quickVoice = voice
+        quickAdd = true
+    }
+    fun closeQuickAdd() {
+        quickVoice = false
+        quickCaptureFeedback = null
+        quickAdd = false
+    }
     var selection by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var quickText by rememberSaveable { mutableStateOf<String?>(null) }
     var importsPending by remember { mutableIntStateOf(0) }
@@ -284,11 +299,11 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
     if (previewImage != null) Dialog(onDismissRequest = { previewImage = null }) {
         Surface { Column { AsyncImage(model = previewImage, contentDescription = "附件图片预览", modifier = Modifier.fillMaxWidth().height(320.dp)); TextButton(onClick = { previewImage = null }) { Text("关闭") } } }
     }
-    BackHandler { if (selection.isNotEmpty()) selection = emptyList() else if (quickAdd) navigate { quickAdd = false } else if (selected != null) leave() else navigate(onBack) }
+    BackHandler { if (selection.isNotEmpty()) selection = emptyList() else if (quickAdd) navigate { closeQuickAdd() } else if (selected != null) leave() else navigate(onBack) }
     Column(Modifier.fillMaxSize().imePadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         val pendingEntry = mediaState?.creates?.firstOrNull { it.id == selected }
         if (quickAdd) {
-            TextButton(onClick = { navigate { quickAdd = false } }) { Text("返回收集箱") }
+            TextButton(onClick = { navigate { closeQuickAdd() } }) { Text("返回收集箱") }
             Text("Quick Add", style = MaterialTheme.typography.headlineSmall)
             OutlinedTextField(enabled = !busy && mediaState != null, value = quickText ?: mediaState?.draftText.orEmpty(), onValueChange = { value ->
                 quickText = value
@@ -300,7 +315,11 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
                     catch (_: Exception) { status = "草稿写入失败，请保留页面并重试" }
                 }
             }, label = { Text("记录内容") }, modifier = Modifier.fillMaxWidth().weight(1f))
-            mediaState?.let { P14R4MediaSection(owner = "draft:${it.draftId}", state = mediaState, remote = emptyList(), enabled = !busy && mediaState != null, compact = keyboardVisible, requestVoice = quickVoice, onVoiceRequestConsumed = { quickVoice = false }, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia) }
+            mediaState?.let { P14R4MediaSection(owner = "draft:${it.draftId}", state = mediaState, remote = emptyList(), enabled = !busy && mediaState != null, compact = keyboardVisible, requestVoice = quickVoice, onVoiceRequestConsumed = { quickVoice = false }, onSource = ::importMedia, onError = { quickCaptureFeedback = it }, onOpen = ::openMedia, onRemove = ::removeMedia) }
+            quickCaptureFeedback?.let { message ->
+                Text(message, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    color = MaterialTheme.colorScheme.error)
+            }
             Button(enabled = !busy && importsPending == 0 && mediaState != null && ((quickText ?: mediaState?.draftText.orEmpty()).isNotBlank() || mediaState?.items.orEmpty().any { it.draftId == mediaState?.draftId && it.wanted }), onClick = {
                 if (busy || importsPending > 0) return@Button
                 busy = true
@@ -309,7 +328,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
                         quickText?.let { text -> writer.submit { mediaStore.text(text) }.await(); quickText = null }
                         writer.awaitPersisted()
                         writer.submit { mediaStore.accept(); P14RemoteWork.enqueue(context) }.await()
-                        quickAdd = false
+                        closeQuickAdd()
                         sync()
                     } catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { status = "记录未提交，本机草稿已保留" }
@@ -392,8 +411,8 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Un
                 Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.primaryContainer) {
                     Box(Modifier.testTag("p14-r4-add").combinedClickable(
                         enabled = mediaState != null && !busy,
-                        onClick = { quickAdd = true },
-                        onLongClick = { quickVoice = true; quickAdd = true },
+                        onClick = { openQuickAdd() },
+                        onLongClick = { openQuickAdd(voice = true) },
                         onLongClickLabel = "语音速记",
                     ).padding(horizontal = 20.dp, vertical = 16.dp)) { Text("添加记录") }
                 }

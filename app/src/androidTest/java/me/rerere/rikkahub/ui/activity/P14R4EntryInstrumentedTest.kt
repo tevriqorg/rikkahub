@@ -233,23 +233,41 @@ class P14R4EntryInstrumentedTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val preferences = context.getSharedPreferences("p14-native-profile", android.content.Context.MODE_PRIVATE)
         val oldProfile = preferences.getString("active_profile", null)
-        val profile = me.rerere.rikkahub.data.remote.p14.P14ProfileStore(context).exportProfile()
-        preferences.edit().putString("active_profile", profile.replace("voice: {enabled: true}", "voice: {enabled: false}")).commit()
+        val profileStore = me.rerere.rikkahub.data.remote.p14.P14ProfileStore(context)
+        val profile = profileStore.exportProfile()
+        val disabledProfile = profile.replace("voice: {enabled: true}", "voice: {enabled: false}")
         val server = Fixture()
         val credentials = P14RuntimeCredentialStore(context)
         val provider = "r4-voice-entry-synthetic"
-        credentials.save(provider, server.url, "synthetic-device")
-        credentials.markActive(provider, server.url)
-        val scenario = ActivityScenario.launch<P14EntryActivity>(P14WorkspaceNavigation.inboxIntent(context))
         try {
-            waitTag("p14-r4-add")
-            compose.onNodeWithTag("p14-r4-add").performTouchInput { longClick() }
-            waitText("Quick Add")
-            waitText("录音入口已在 Profile 中关闭")
-            assertTrue(server.conversationCreates.isEmpty())
+            assertTrue(preferences.edit().putString("active_profile", disabledProfile).commit())
+            assertFalse("Synthetic Profile must disable the microphone entry", profileStore.captureEnabled("voice"))
+            credentials.save(provider, server.url, "synthetic-device")
+            credentials.markActive(provider, server.url)
+            ActivityScenario.launch<P14EntryActivity>(P14WorkspaceNavigation.inboxIntent(context)).use {
+                val add = hasTestTag("p14-r4-add") and isEnabled()
+                compose.waitUntil(30_000) {
+                    compose.onAllNodes(add).fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1
+                }
+                compose.onNode(add).performTouchInput { longClick() }
+                waitText("Quick Add")
+                val disabled = "录音入口已在 Profile 中关闭"
+                waitText(disabled)
+                compose.onNodeWithText(disabled).assertIsDisplayed()
+                compose.onNodeWithText("录音").assertIsNotEnabled()
+                compose.onNodeWithText("正在录制 AAC / m4a").assertDoesNotExist()
+                val observedSyncs = server.replayReads.get()
+                compose.waitUntil(30_000) { server.replayReads.get() > observedSyncs }
+                compose.onNodeWithText(disabled).assertIsDisplayed()
+                assertTrue(server.conversationCreates.isEmpty())
+            }
         } finally {
-            scenario.close(); credentials.clear(provider); server.close()
-            preferences.edit().apply { if (oldProfile == null) remove("active_profile") else putString("active_profile", oldProfile) }.commit()
+            try { credentials.clear(provider); server.close() }
+            finally {
+                assertTrue(preferences.edit().apply {
+                    if (oldProfile == null) remove("active_profile") else putString("active_profile", oldProfile)
+                }.commit())
+            }
         }
     }
 
@@ -506,6 +524,7 @@ class P14R4EntryInstrumentedTest {
         val remoteHistoryReads = CopyOnWriteArrayList<String>()
         val remoteHistoryWrites = CopyOnWriteArrayList<String>()
         val historyMediaReads = CopyOnWriteArrayList<String>()
+        val replayReads = java.util.concurrent.atomic.AtomicInteger(0)
         val tagWrites = CopyOnWriteArrayList<JsonObject>()
         val legacyTagWrites = CopyOnWriteArrayList<String>()
         @Volatile var resumeOffline = false
@@ -577,6 +596,7 @@ class P14R4EntryInstrumentedTest {
             if (method == "GET" && path.substringBefore('?') == "/v1/entries" && r4Failure != null) return r4Failure to "{}"
             if (method == "GET" && path.substringBefore('?') == "/v1/entries") return 200 to """{"items":[${entry()}],"has_more":false,"offset":0,"total":1,"limit":${if (path.contains("limit=1&") || path.endsWith("limit=1")) 1 else 100}}"""
             if (method == "GET" && path.substringBefore('?') == "/v1/sync/events") {
+                replayReads.incrementAndGet()
                 return 200 to """{"events":[],"next_after":0,"watermark":0,"has_more":false}"""
             }
             if (method == "GET" && path == "/v1/entries/synthetic-unbound") return 200 to entry()
