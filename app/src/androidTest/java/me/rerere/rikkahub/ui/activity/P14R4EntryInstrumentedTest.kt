@@ -359,6 +359,7 @@ class P14R4EntryInstrumentedTest {
                 nativeId = product.adoptR4Conversation("free-remote", settings, native)
                 val id = requireNotNull(nativeId)
                 assertEquals("free-remote", product.nativeResumeId(id.toString(), providerId.toString()))
+                server.resumeOffline = true
                 val accepted = product.acceptRikkaMessage(id.toString(), id.toString(),
                     me.rerere.ai.ui.UIMessage(role = me.rerere.ai.core.MessageRole.USER,
                         parts = listOf(me.rerere.ai.ui.UIMessagePart.Text("同一会话的合成后续"))), assistant.id.toString(), model.id.toString())
@@ -441,6 +442,7 @@ class P14R4EntryInstrumentedTest {
         val remoteHistoryWrites = CopyOnWriteArrayList<String>()
         val tagWrites = CopyOnWriteArrayList<JsonObject>()
         val legacyTagWrites = CopyOnWriteArrayList<String>()
+        @Volatile var resumeOffline = false
         @Volatile var tagConflict = false
         @Volatile var acceptedManualTags = emptyList<String>()
         @Volatile var conflict = false
@@ -467,6 +469,7 @@ class P14R4EntryInstrumentedTest {
         }.toString()
         @Synchronized private fun response(method: String, path: String, payload: String): Pair<Int, String> {
             val route = path.substringBefore('?')
+            if (method == "GET" && route == "/v1/remote-runtime/session" && resumeOffline) return 503 to "{}"
             if (method == "GET" && route == "/v1/remote-runtime/session" && supportsResume)
                 return 200 to """{"conversation_id":"free-remote","entry_id":null}"""
             if (route == "/v1/entries/synthetic-unbound/tags") {
