@@ -455,6 +455,17 @@ private fun P14EntryScreen(
             return
         }
         if (conversationId == null) {
+            val r4Connection = remember { P14RuntimeCredentialStore(context).activeConnection() }
+            if (r4Connection != null) {
+                P14R4Inbox(
+                    connection = r4Connection,
+                    onCapture = { captureOpen = true },
+                    onChat = { conversationId = it; input = ""; chatActive = true },
+                    onAi = { P14WorkspaceNavigation.openAi(context) },
+                    onBack = onBack,
+                )
+                return
+            }
             inboxStateHolder.SaveableStateProvider("p14-inbox") {
                 P14TickTickInboxScreen(
                 rows = inboxRows,

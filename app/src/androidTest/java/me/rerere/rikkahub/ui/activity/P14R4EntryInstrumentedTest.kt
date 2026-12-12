@@ -1,0 +1,110 @@
+package me.rerere.rikkahub.ui.activity
+
+import android.content.Intent
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.serialization.json.*
+import me.rerere.rikkahub.data.remote.p14.P14RuntimeCredentialStore
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.concurrent.thread
+
+/** Synthetic HTTP loopback only; launches the actual inbox Activity, never an AI endpoint. */
+@RunWith(AndroidJUnit4::class)
+class P14R4EntryInstrumentedTest {
+    @get:Rule val compose = createEmptyComposeRule()
+    @Test fun actualInboxOpensUnboundEntryAndPreservesConflictDraftAcrossRecreation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture()
+        val credentials = P14RuntimeCredentialStore(context)
+        val provider = "r4-synthetic"
+        credentials.save(provider, server.url, "synthetic-device")
+        credentials.markActive(provider, server.url)
+        val scenario = ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java))
+        try {
+            waitText("合成记录")
+            compose.onNodeWithText("合成记录").performClick()
+            compose.onNodeWithText("开始和 AI 聊").assertIsDisplayed()
+            compose.onNodeWithText("标题").performTextReplacement("本机标题")
+            compose.waitUntil(30_000) { server.requests.any { it["title"]?.jsonPrimitive?.content == "本机标题" } }
+            assertEquals("2026-12-12T04:00:00.123456Z", server.requests.first()["expected_updated_at"]!!.jsonPrimitive.content)
+            waitText("返回收集箱")
+            // A concurrent server update rejects the next save; the client must retain its local edit.
+            server.conflict = true
+            compose.onNodeWithText("正文").performTextReplacement("冲突草稿")
+            waitText("其他设备已修改此记录。本机草稿已保留，未覆盖云端。")
+            scenario.recreate()
+            waitText("本机标题")
+            // Saveable selected identity restores the detail; no conversation is required.
+            compose.onNodeWithText("冲突草稿").assertIsDisplayed()
+            compose.onNodeWithText("其他设备已修改此记录。本机草稿已保留，未覆盖云端。").assertIsDisplayed()
+            assertEquals("合成正文", server.body)
+            assertTrue(server.requests.all { it["client_operation_id"]!!.jsonPrimitive.content.isNotBlank() })
+        } finally { scenario.close(); credentials.clear(provider); server.close() }
+    }
+    private fun waitText(text: String) = compose.waitUntil(30_000) {
+        compose.onAllNodesWithText(text).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+    }
+    private class Fixture : AutoCloseable {
+        private val socket = ServerSocket(0, 20, java.net.InetAddress.getByName("127.0.0.1"))
+        val url = "http://127.0.0.1:${socket.localPort}/v1"
+        val requests = CopyOnWriteArrayList<JsonObject>()
+        @Volatile var conflict = false
+        @Volatile var body = "合成正文"
+        @Volatile private var title = "合成记录"
+        @Volatile private var version = "2026-12-12T04:00:00.123456Z"
+        @Volatile private var open = true
+        init { thread(isDaemon = true) { while (open) try { val client = socket.accept(); thread(isDaemon = true) { client.use(::handle) } } catch (_: Exception) { } } }
+        private fun entry() = buildJsonObject {
+            put("entry_id", "synthetic-unbound"); put("title", title); put("body_text", body)
+            put("updated_at", version); put("conversation_id", JsonNull)
+        }.toString()
+        @Synchronized private fun response(method: String, path: String, payload: String): Pair<Int, String> {
+            if (method == "GET" && path.substringBefore('?') == "/v1/entries") return 200 to """{"items":[${entry()}],"has_more":false}"""
+            if (method == "GET" && path == "/v1/entries/synthetic-unbound") return 200 to entry()
+            if (method == "PATCH" && path == "/v1/entries/synthetic-unbound") {
+                val patch = Json.parseToJsonElement(payload).jsonObject
+                requests.add(patch)
+                if (conflict) return 409 to "{}"
+                title = patch["title"]!!.jsonPrimitive.content
+                body = patch["body_text"]!!.jsonPrimitive.content
+                version = "2026-12-12T05:00:00.123457Z"
+                return 200 to entry()
+            }
+            return 404 to "{}"
+        }
+        private fun handle(client: Socket) {
+            client.soTimeout = 10_000
+            val input = client.getInputStream().buffered()
+            val header = java.io.ByteArrayOutputStream()
+            while (true) {
+                val byte = input.read(); if (byte < 0) return
+                header.write(byte)
+                val bytes = header.toByteArray()
+                if (bytes.size >= 4 && bytes.takeLast(4) == listOf<Byte>(13, 10, 13, 10)) break
+                check(bytes.size < 65_536)
+            }
+            val lines = header.toString(Charsets.US_ASCII.name()).split("\r\n")
+            val first = lines.first().split(' ')
+            val length = lines.firstOrNull { it.startsWith("Content-Length:", true) }?.substringAfter(':')?.trim()?.toInt() ?: 0
+            val bytes = ByteArray(length)
+            var count = 0
+            while (count < length) { val n = input.read(bytes, count, length - count); if (n < 0) return; count += n }
+            val (code, json) = response(first[0], first[1], bytes.toString(Charsets.UTF_8))
+            val data = json.toByteArray(Charsets.UTF_8)
+            client.getOutputStream().apply {
+                write("HTTP/1.1 $code Synthetic\r\nContent-Type: application/json\r\nContent-Length: ${data.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                write(data); flush()
+            }
+        }
+        override fun close() { open = false; socket.close() }
+    }
+}

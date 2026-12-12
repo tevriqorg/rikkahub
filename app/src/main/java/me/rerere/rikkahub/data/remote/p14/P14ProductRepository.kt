@@ -386,6 +386,8 @@ internal class P14ProductRepository(
 
     suspend fun syncAndFlushActive(): Boolean = syncMutex.withLock { withContext(Dispatchers.IO) {
         val connection = credentialStore.activeConnection() ?: return@withContext false
+        val r4Api = P14R4EntryApi(http, connection.baseUrl, connection.bearerToken)
+        P14R4EntryStore.open(appContext, connection).flush(r4Api::patch)
         val manifest = P14ManifestPolicy.load(appContext, connection, http)
         P14ManifestPolicy.requireChat(manifest)
         replay(connection)

@@ -1,0 +1,30 @@
+package me.rerere.rikkahub.data.remote.p14
+
+import kotlinx.coroutines.test.runTest
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.junit.Assert.*
+import org.junit.Test
+
+class P14R4EntryApiTest {
+    @Test fun realTimestampAndOpaqueIdentityReachEntryPatchWithoutMessageEdit() = runTest {
+        var captured: Request? = null
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            captured = chain.request()
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("synthetic")
+                .body("""{"entry_id":"e/1","title":"标题","body_text":"正文","updated_at":"2026-12-12T04:00:00.123456Z","conversation_id":null,"future":true}""".toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        val api = P14R4EntryApi(http, "https://p14.example/tenant/v1/", "synthetic-token")
+        val entry = api.patch("e/1", P14R4EntryPatch("operation", "2026-12-12T04:00:00.123456Z", "标题", "正文"))
+        assertEquals("/tenant/v1/entries/e%2F1", captured!!.url.encodedPath)
+        assertEquals("PATCH", captured!!.method)
+        assertEquals("Bearer synthetic-token", captured!!.header("Authorization"))
+        assertTrue(Buffer().also { captured!!.body!!.writeTo(it) }.readUtf8().contains("2026-12-12T04:00:00.123456Z"))
+        assertNull(entry.conversationId)
+    }
+    @Test fun bearerRequiresTlsOutsideLoopback() {
+        assertTrue(runCatching { P14R4EntryApi(OkHttpClient(), "http://p14.example/v1", "synthetic") }.exceptionOrNull() is IllegalArgumentException)
+    }
+}
