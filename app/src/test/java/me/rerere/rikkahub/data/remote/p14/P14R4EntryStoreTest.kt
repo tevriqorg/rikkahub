@@ -146,6 +146,32 @@ class P14R4EntryStoreTest {
         assertNull(result.pendingTags)
     }
 
+    @Test fun replayDoesNotLoseNewerServerDataWhenAnOldTagOperationIsAcknowledged() = runTest {
+        val disk = Disk()
+        val base = entry()
+        val store = disk.open()
+        store.ingest(base)
+        store.update(base.id) { it.copy(manualTags = listOf("本次标签")) }
+        var requestBeforeRestart: P14R4TagUpdate? = null
+        try {
+            store.flushTags { _, request -> requestBeforeRestart = request; throw IOException("ack lost") }
+        } catch (_: IOException) { }
+        val ack = base.copy(updatedAt = "2026-12-12T04:00:01.123456Z", tags = listOf(P14R4Tag("本次标签", "manual")))
+        val newer = ack.copy(updatedAt = "2026-12-12T04:00:02.123456Z", body = "另一设备新版本")
+        assertTrue(store.applyReplay(0, 4, listOf(P14R4ReplayChange(newer.id, newer.updatedAt, newer))))
+        val resumed = disk.open()
+        assertEquals(version, resumed.entries().single().server.updatedAt)
+        resumed.flushTags { _, retry ->
+            assertEquals(requestBeforeRestart, retry)
+            ack // Cached server acknowledgment predates the replayed update.
+        }
+        val settled = disk.open()
+        assertEquals(4L, settled.replayCursor())
+        assertEquals(newer, settled.entries().single().server)
+        assertEquals("另一设备新版本", settled.entries().single().draftBody)
+        assertNull(settled.entries().single().deferredServer)
+    }
+
     @Test fun normalizationSupportsHashPrefixInternalSpaceAndUnicodeCodePoints() {
         assertEquals(listOf("a B", "旧"), p14R4ManualTags("## 旧\n# a B\n 旧 "))
         assertEquals(1, p14R4ManualTags("😃".repeat(64)).size)

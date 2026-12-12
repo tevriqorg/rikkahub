@@ -29,6 +29,7 @@ internal data class P14R4LocalEntry(
     val manualTags: List<String> = server.manualTagNames,
     val pendingTags: P14R4TagUpdate? = null,
     val tagGuardUnavailable: Boolean = false,
+    val deferredServer: P14R4Entry? = null,
 ) {
     val tagsDirty: Boolean get() = manualTags != server.manualTagNames
     val effectiveTags: List<P14R4Tag> get() =
@@ -77,7 +78,17 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
 
     private fun merge(rows: List<P14R4LocalEntry>, entry: P14R4Entry): List<P14R4LocalEntry> {
         val old = rows.find { it.server.id == entry.id }
-        if (old != null && (!canReplace(old) || older(entry.updatedAt, old.server.updatedAt))) return rows
+        if (old != null) {
+            if (older(entry.updatedAt, old.server.updatedAt)) return rows
+            if (!canReplace(old)) {
+                // Replay may advance while a request is awaiting its ACK. Preserve the
+                // newer remote data, without rebasing or consuming the local draft version.
+                val known = old.deferredServer ?: old.server
+                return if (older(known.updatedAt, entry.updatedAt)) rows.map {
+                    if (it.server.id == entry.id) it.copy(deferredServer = entry) else it
+                } else rows
+            }
+        }
         return rows.filterNot { it.server.id == entry.id } + P14R4LocalEntry(entry)
     }
     fun ingest(entry: P14R4Entry) = change { rows -> merge(rows, entry) }
@@ -92,7 +103,7 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
         for (update in updates) {
             val entry = update.entry
             rows = if (entry != null) merge(rows, entry) else rows.mapNotNull { row ->
-                if (row.server.id != update.id || older(update.occurredAt, row.server.updatedAt)) row
+                if (row.server.id != update.id || older(update.occurredAt, (row.deferredServer ?: row.server).updatedAt)) row
                 else if (canReplace(row)) null
                 else row.copy(conflict = true)
             }
@@ -137,7 +148,7 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
                         trashed = acknowledge(current.trashed, request.trashed ?: item.server.trashed, response.trashed),
                         subtasks = acknowledge(current.subtasks, request.subtasks ?: item.server.subtasks, response.subtasks),
                         manualTags = acknowledge(current.manualTags, item.server.manualTagNames, response.manualTagNames),
-                    )
+                    ).let(::settleDeferred)
                 } }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: P14R4HttpFailure) {
@@ -175,7 +186,7 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
                         archived = acknowledge(current.archived, item.server.archived, response.archived),
                         trashed = acknowledge(current.trashed, item.server.trashed, response.trashed),
                         subtasks = acknowledge(current.subtasks, item.server.subtasks, response.subtasks),
-                    )
+                    ).let(::settleDeferred)
                 } }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: P14R4HttpFailure) {
@@ -187,6 +198,12 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
                 }
             }
         }
+    }
+
+    private fun settleDeferred(row: P14R4LocalEntry): P14R4LocalEntry {
+        val deferred = row.deferredServer ?: return row
+        if (!older(row.server.updatedAt, deferred.updatedAt)) return row.copy(deferredServer = null)
+        return if (canReplace(row)) P14R4LocalEntry(deferred) else row
     }
 
     private fun <T> acknowledge(current: T, sent: T, response: T): T = if (current == sent) response else current
