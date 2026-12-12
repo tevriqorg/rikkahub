@@ -165,3 +165,60 @@ UI layout and system-back/task reuse need actual device/emulator verification.
 The R4 settings Profile link reuses the existing editor but limits that surface to
 Profile content; legacy list/view and explicit location-capture controls are not
 reintroduced through that link. Old profile behavior is retained.
+
+## Entry media / R4 Quick Add candidate
+
+Confirmed R4 Quick Add now uses a persistent text/material draft and an immutable
+create queue. It creates an unbound Entry through the pinned M1 device-authorized
+`POST /v1/corpus/entries`, not the legacy capture route that creates a conversation.
+The exact create payload/operation ID survives retry. Pending local Entries remain
+visible and can accept further media; a server timestamp is never fabricated.
+
+Both Quick Add and unbound detail use the same photo/scan/file/voice controls.
+Photo/file use real system OpenDocument contracts. Scan uses system camera capture,
+explicitly described as a camera scan without automatic edge cropping. Voice uses
+MediaRecorder MPEG_4 + AAC, audio/mp4 and .m4a metadata; stop/background/disposal
+finalizes the source before durable import. Compiled Profile capability flags and
+OS permissions still apply; disabled capabilities remain visible and are explained.
+Permission/picker targets retain their original owner, including a late result
+arriving after its draft has been accepted.
+
+The existing Capture importer is reused with a separate managed-source directory
+so old draft cleanup cannot delete new detail sources. Imports and media-state
+writes run on the process-owned FIFO IO queue. The native resumable uploader and
+the existing encrypted durable uploader share the same bounded file-slice body;
+the legacy encrypted route, provider URLs, credentials and signing remain unchanged.
+R4 media goes only to the configured M1 REST endpoint over the existing strict
+HTTPS/loopback transport.
+
+R4 upload uses stable client attachment IDs, size/SHA-256/kind/MIME metadata,
+resumes from server received_bytes and binds READY media with stable operation IDs:
+POST /attachments; PUT /attachments/{id}/content?offset=...;
+POST /entries/{entry_id}/attachments/{id}. Removal queues the idempotent DELETE
+Entry-binding route; it does not physically erase source bytes. No conversation
+or message API is used by this path. MediaStore participates in foreground sync
+and the existing WorkManager pending/retry check. Local image preview and AAC audio
+playback are provided; other files use an explicit read-granted system viewer.
+
+Core JVM harness: 24 tests passed, including interrupted upload with a lost reply,
+resumed exact bytes, stable ID reuse, offline Quick Add/reopen, four material kinds,
+correct Entry ownership, late picker ownership, delete and full-length ID operation
+limits. The importer also compiles in that harness. The harness does not compile
+Compose, ProductRepository integration, MediaRecorder or ActivityResult wiring.
+Isolated M1 media contract: 1 test passed using device credentials, temporary SQLite,
+synthetic photo/scan/file payloads and an actual generated 0.3-second AAC/m4a silence
+sample. It verified repeat upload/bind/detach, wrong-Entry rejection, MIME/kind/ID
+preservation and zero conversations. This is not Android hardware acceptance.
+
+Added real Activity regression checks for four entry points and Quick Add draft
+recreation remain unrun. Complete Android compilation, picker/camera/microphone
+permissions, device recording/playback, rotation during acquisition and force-kill
+remain unverified. The root build remains pinned to the previous navigation commit;
+this step did not dispatch CI, change versions or modify any other repository.
+
+Limits: no automatic document cropping/OCR; user files require a system viewer;
+source copies are retained after unlink and need later storage management; disk
+failure before import acknowledgement and death during active acquisition remain
+unaccepted. Concurrent own media binding and text changes can yield a safe 409;
+there is no silent forced timestamp rebase. Cross-device media replay/WS convergence
+and conflict-resolution UX are still separate unfinished M2 acceptance work.

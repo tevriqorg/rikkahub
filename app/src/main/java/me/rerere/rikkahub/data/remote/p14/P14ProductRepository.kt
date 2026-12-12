@@ -421,7 +421,9 @@ internal class P14ProductRepository(
         }, r4 = {
             if (P14R4CapabilityGate.open(appContext, connection).confirmed()) {
                 val api = P14R4EntryApi(http, connection.baseUrl, connection.bearerToken)
-                P14R4EntryStore.open(appContext, connection).flush(api::patch)
+                val entryStore = P14R4EntryStore.open(appContext, connection)
+                entryStore.flush(api::patch)
+                P14R4MediaStore.open(appContext, connection).flush(api, entryStore::ingest)
             }
         })
         true
@@ -446,7 +448,7 @@ internal class P14ProductRepository(
             if (!P14R4CapabilityGate.open(appContext, connection).confirmed()) return@withContext false
             // Keep WorkManager retries scheduled after optional R4 delivery fails, without
             // preventing legacy replay/outbox from completing on every pass.
-            runCatching { P14R4EntryStore.open(appContext, connection).hasRetryableDelivery() }.getOrDefault(true)
+            runCatching { P14R4EntryStore.open(appContext, connection).hasRetryableDelivery() || P14R4MediaStore.open(appContext, connection).pending() }.getOrDefault(true)
         }
     }
 

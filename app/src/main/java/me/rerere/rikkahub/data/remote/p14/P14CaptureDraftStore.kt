@@ -33,10 +33,10 @@ internal object P14DraftCodec {
     fun decode(raw: String): P14CaptureDraft = json.decodeFromString(raw)
 }
 
-internal class P14CaptureDraftStore(context: Context) {
+internal class P14CaptureDraftStore(context: Context, sourceDirectory: String = "p14_capture_draft") {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("p14-capture-draft-v1", Context.MODE_PRIVATE)
-    private val root = File(app.filesDir, "p14_capture_draft").apply { mkdirs() }
+    private val root = File(app.filesDir, sourceDirectory).apply { mkdirs() }
 
     fun read(): P14CaptureDraft = prefs.getString("draft", null)?.let {
         runCatching { P14DraftCodec.decode(it) }.getOrNull()
@@ -55,7 +55,12 @@ internal class P14CaptureDraftStore(context: Context) {
                 scan -> "image/jpeg"
                 else -> "application/octet-stream"
             }
-        val original = source.lastPathSegment?.substringAfterLast('/')?.take(150) ?: "material"
+        val displayName = runCatching {
+            app.contentResolver.query(source, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()
+        val original = (displayName ?: source.lastPathSegment)?.substringAfterLast('/')?.take(150) ?: "material"
         val extension = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
             ?.takeIf { it.length in 1..8 && it.all(Char::isLetterOrDigit) }
         val file = File(root, "${UUID.randomUUID()}${extension?.let { ".$it" }.orEmpty()}")

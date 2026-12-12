@@ -497,7 +497,6 @@ private fun P14EntryScreen(
             if (confirmedR4Connection != null && r4Supported) {
                 P14R4Inbox(
                     connection = confirmedR4Connection,
-                    onCapture = { captureOpen = true },
                     onChat = { conversationId = it; input = ""; chatActive = true },
                     onAi = { P14WorkspaceNavigation.openAi(context) },
                     onLocalRecords = { legacyWorkbench = true },

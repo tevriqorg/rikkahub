@@ -140,6 +140,31 @@ class P14R4EntryInstrumentedTest {
             assertTrue(server.requests.isEmpty())
         } } finally { db.close(); credentials.clear(provider); server.close() }
     }
+    @Test fun quickAddAndUnboundDetailExposePhotoScanFileAndVoiceContracts() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture()
+        val credentials = P14RuntimeCredentialStore(context)
+        val provider = "r4-media-controls-synthetic"
+        credentials.save(provider, server.url, "synthetic-device")
+        credentials.markActive(provider, server.url)
+        val scenario = ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java))
+        try {
+            waitText("合成记录")
+            compose.onNodeWithText("合成记录").performClick()
+            listOf("照片", "扫描", "文件", "录音").forEach { compose.onNodeWithText(it).assertIsDisplayed() }
+            compose.onNodeWithText("开始和 AI 聊").assertIsDisplayed()
+            compose.onNodeWithText("返回收集箱").performClick()
+            compose.onNodeWithText("添加记录").performClick()
+            waitText("Quick Add")
+            listOf("照片", "扫描", "文件", "录音").forEach { compose.onNodeWithText(it).assertIsDisplayed() }
+            compose.onNodeWithText("记录内容").performTextInput("离线附件草稿")
+            scenario.recreate()
+            waitText("Quick Add")
+            compose.onNodeWithText("离线附件草稿").assertIsDisplayed()
+            assertTrue(server.conversationCreates.isEmpty())
+        } finally { scenario.close(); credentials.clear(provider); server.close() }
+    }
+
     private fun waitText(text: String) = compose.waitUntil(30_000) {
         compose.onAllNodesWithText(text).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
     }

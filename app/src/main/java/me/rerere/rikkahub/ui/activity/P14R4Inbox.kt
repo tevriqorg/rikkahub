@@ -10,6 +10,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -19,14 +20,28 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.remote.p14.*
 import okhttp3.OkHttpClient
 import java.util.UUID
+import java.io.File
+import android.net.Uri
+import android.media.MediaPlayer
+import androidx.compose.ui.window.Dialog
+import coil3.compose.AsyncImage
 
 /** R4 vertical slice at the existing P14 inbox entry point; old Capture and native chat remain shared. */
 @Composable
-internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit, onChat: (String) -> Unit, onAi: () -> Unit, onLocalRecords: () -> Unit, onBack: () -> Unit) {
+internal fun P14R4Inbox(connection: P14RuntimeConnection, onChat: (String) -> Unit, onAi: () -> Unit, onLocalRecords: () -> Unit, onBack: () -> Unit) {
     val context = LocalContext.current
+    val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val scope = rememberCoroutineScope()
     val store = remember(connection) { P14R4EntryStore.open(context, connection) }
     val api = remember(connection) { P14R4EntryApi(OkHttpClient(), connection.baseUrl, connection.bearerToken) }
+    val mediaStore = remember(connection) { P14R4MediaStore.open(context, connection) }
+    var mediaState by remember(connection) { mutableStateOf<P14R4MediaState?>(null) }
+    var quickAdd by rememberSaveable { mutableStateOf(false) }
+    var quickText by rememberSaveable { mutableStateOf<String?>(null) }
+    var importsPending by remember { mutableIntStateOf(0) }
+    var previewImage by remember { mutableStateOf<File?>(null) }
+    var audioPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    DisposableEffect(Unit) { onDispose { audioPlayer?.release() } }
     var rows by remember(connection) { mutableStateOf(emptyList<P14R4LocalEntry>()) }
     val writer = remember(connection) { P14R4EditWriter.forConnection(connection) }
     var unsavedId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -41,6 +56,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
             writer.awaitPersisted()
             withContext(Dispatchers.IO) {
             store.flush(api::patch)
+            mediaStore.flush(api, store::ingest)
             var offset = 0
             do {
                 val page = api.listEntries(offset)
@@ -53,6 +69,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { status = "暂时无法同步，本机修改已保留" }
         rows = withContext(Dispatchers.IO) { runCatching { store.entries() }.getOrDefault(rows) }
+        mediaState = withContext(Dispatchers.IO) { runCatching { mediaStore.state() }.getOrNull() }
     }
     // The existing WorkManager path also drains the same durable queue after process restart.
     LaunchedEffect(connection) { while (true) { sync(); delay(5_000) } }
@@ -76,6 +93,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
                     writer.submit { store.edit(id, title, body) }.await()
                     unsavedId = null
                 }
+                quickText?.let { text -> writer.submit { mediaStore.text(text) }.await(); quickText = null }
                 writer.awaitPersisted()
                 P14RemoteWork.enqueue(context)
                 action()
@@ -85,9 +103,108 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
         }
     }
     fun leave() { navigate { selected = null } }
-    BackHandler { if (selected != null) leave() else navigate(onBack) }
+    fun importMedia(uri: Uri, kind: String, duration: Long?, owner: String) {
+        importsPending++
+        val completion = writer.submit {
+            val capability = when (kind) { "IMAGE" -> "photo"; "SCAN" -> "scan"; "VOICE" -> "voice"; else -> "file" }
+            check(P14ProfileStore(context).captureEnabled(capability)) { "Profile disabled $capability" }
+            val source = P14CaptureDraftStore(context, "p14_r4_media_sources").import(uri, scan = kind == "SCAN", voiceDurationMs = duration)
+            val file = File(java.net.URI(source.locator))
+            require(file.length() in 1..(2L * 1024 * 1024 * 1024))
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input -> val buffer = ByteArray(1024 * 1024); while (true) { val count = input.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) } }
+            mediaStore.add(P14R4MediaItem(
+                entryId = owner.takeIf { !it.startsWith("draft:") },
+                draftId = owner.takeIf { it.startsWith("draft:") }?.removePrefix("draft:"),
+                locator = source.locator, kind = kind, mime = source.mime,
+                name = if (kind == "VOICE") "recording-${UUID.randomUUID()}.m4a" else source.originalName.takeIf { it.isNotBlank() && it !in setOf(".", "..") } ?: "attachment",
+                bytes = file.length(), sha256 = digest.digest().joinToString("") { "%02x".format(it) }, durationMs = duration,
+            ))
+            P14RemoteWork.enqueue(context)
+        }
+        scope.launch {
+            try { completion.await(); mediaState = withContext(Dispatchers.IO) { mediaStore.state() } }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { status = "附件未写入队列，源文件仍保留，请重试" }
+            finally { importsPending-- }
+        }
+    }
+    fun openMedia(id: String, locator: String?, mime: String) {
+        scope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    locator?.let { File(java.net.URI(it)) }?.takeIf { it.isFile }
+                        ?: api.download(id, File(context.cacheDir, "p14_r4_preview_${UUID.randomUUID()}"))
+                }
+                when {
+                    mime.startsWith("image/") -> previewImage = file
+                    mime.startsWith("audio/") -> {
+                        audioPlayer?.release()
+                        val player = MediaPlayer()
+                        audioPlayer = player
+                        player.setDataSource(file.path)
+                        player.setOnPreparedListener { it.start() }
+                        player.setOnCompletionListener { it.release(); if (audioPlayer == it) audioPlayer = null }
+                        player.setOnErrorListener { failed, _, _ -> failed.release(); if (audioPlayer == failed) audioPlayer = null; status = "音频无法播放，本机文件仍保留"; true }
+                        player.prepareAsync()
+                    }
+                    else -> openP14R4LocalMedia(context, file, mime)
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { status = "暂时无法打开附件；未删除本机资料" }
+        }
+    }
+    fun removeMedia(entryId: String?, id: String, attachment: P14R4Attachment? = null) {
+        val completion = writer.submit {
+            if (attachment != null && entryId != null) mediaStore.removeRemote(entryId, attachment) else mediaStore.remove(id)
+            P14RemoteWork.enqueue(context)
+        }
+        scope.launch {
+            try { completion.await(); mediaState = withContext(Dispatchers.IO) { mediaStore.state() }; sync() }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { status = "移除未同步，本机资料仍保留" }
+        }
+    }
+    if (previewImage != null) Dialog(onDismissRequest = { previewImage = null }) {
+        Surface { Column { AsyncImage(model = previewImage, contentDescription = "附件图片预览", modifier = Modifier.fillMaxWidth().height(320.dp)); TextButton(onClick = { previewImage = null }) { Text("关闭") } } }
+    }
+    BackHandler { if (quickAdd) navigate { quickAdd = false } else if (selected != null) leave() else navigate(onBack) }
     Column(Modifier.fillMaxSize().imePadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (item == null) {
+        val pendingEntry = mediaState?.creates?.firstOrNull { it.id == selected }
+        if (quickAdd) {
+            TextButton(onClick = { navigate { quickAdd = false } }) { Text("返回收集箱") }
+            Text("Quick Add", style = MaterialTheme.typography.headlineSmall)
+            OutlinedTextField(enabled = !busy, value = quickText ?: mediaState?.draftText.orEmpty(), onValueChange = { value ->
+                quickText = value
+                val completion = writer.submit { mediaStore.text(value) }
+                scope.launch {
+                    try { completion.await(); if (quickText == value) quickText = null; mediaState = withContext(Dispatchers.IO) { mediaStore.state() } }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { status = "草稿写入失败，请保留页面并重试" }
+                }
+            }, label = { Text("记录内容") }, modifier = Modifier.fillMaxWidth().weight(1f))
+            mediaState?.let { P14R4MediaSection(owner = "draft:${it.draftId}", state = mediaState, remote = emptyList(), enabled = !busy, compact = keyboardVisible, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia) }
+            Button(enabled = !busy && importsPending == 0 && mediaState != null, onClick = {
+                busy = true
+                scope.launch {
+                    try {
+                        quickText?.let { text -> writer.submit { mediaStore.text(text) }.await(); quickText = null }
+                        writer.awaitPersisted()
+                        writer.submit { mediaStore.accept(); P14RemoteWork.enqueue(context) }.await()
+                        quickAdd = false
+                        sync()
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { status = "记录未提交，本机草稿已保留" }
+                    finally { busy = false }
+                }
+            }, modifier = Modifier.fillMaxWidth()) { Text("保存到收集箱") }
+        } else if (item == null && pendingEntry != null) {
+            TextButton(onClick = { leave() }) { Text("返回收集箱") }
+            Text(pendingEntry.title, style = MaterialTheme.typography.titleLarge)
+            Text(pendingEntry.body, modifier = Modifier.weight(1f))
+            Text(if (pendingEntry.conflict) "提交冲突，本机内容保留" else "已保存在本机，等待同步")
+            P14R4MediaSection(owner = pendingEntry.id, state = mediaState, remote = emptyList(), enabled = !busy, compact = keyboardVisible, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia)
+        } else if (item == null) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 TextButton(onClick = { navigate { P14WorkspaceNavigation.openNativeDrawer(context) } }) { Text("≡ 会话") }
                 Text("收集箱", style = MaterialTheme.typography.headlineSmall)
@@ -100,6 +217,9 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
                 }
             }
             LazyColumn(Modifier.weight(1f)) {
+                items(mediaState?.creates.orEmpty(), key = { "pending-${it.id}" }) { pending ->
+                    TextButton(onClick = { selected = pending.id }) { Text(pending.title + " · 待同步") }
+                }
                 items(rows.filter { row -> tag == null || row.server.tags.any { it.name == tag } }, key = { it.server.id }) { row ->
                     Column(Modifier.fillMaxWidth().clickable { selected = row.server.id }.padding(vertical = 12.dp)) {
                         Text(row.draftTitle, style = MaterialTheme.typography.titleMedium)
@@ -109,7 +229,7 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
                 }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                TextButton(onClick = { navigate(onCapture) }) { Text("添加记录") }
+                TextButton(enabled = mediaState != null, onClick = { quickAdd = true }) { Text("添加记录") }
                 TextButton(onClick = { navigate { P14WorkspaceNavigation.openNativeSettings(context) } }) { Text("设置") }
             }
             P14WorkspaceTabs(aiSelected = false, onInbox = {}, onAi = { navigate(onAi) })
@@ -130,8 +250,9 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
             }
             OutlinedTextField(enabled = !busy, value = item.draftTitle, onValueChange = { edit(it, item.draftBody) }, label = { Text("标题") }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(enabled = !busy, value = item.draftBody, onValueChange = { edit(item.draftTitle, it) }, label = { Text("正文") }, modifier = Modifier.fillMaxWidth().weight(1f))
+            P14R4MediaSection(owner = item.server.id, state = mediaState, remote = item.server.attachments, enabled = !busy, compact = keyboardVisible, onSource = ::importMedia, onError = { status = it }, onOpen = ::openMedia, onRemove = ::removeMedia)
             if (item.conflict) Text("其他设备已修改此记录。本机草稿已保留，未覆盖云端。", color = MaterialTheme.colorScheme.error)
-            Button(enabled = !busy && !item.conflict, onClick = {
+            if (!keyboardVisible) Button(enabled = !busy && !item.conflict, onClick = {
                 busy = true
                 scope.launch {
                     try {
@@ -151,7 +272,8 @@ internal fun P14R4Inbox(connection: P14RuntimeConnection, onCapture: () -> Unit,
                 }
             }, modifier = Modifier.fillMaxWidth()) { Text(if (item.server.conversationId == null) "开始和 AI 聊" else "继续和 AI 聊") }
         }
-        if (unsavedId != null) Text("正在保存本机草稿…")
+        if (importsPending > 0) Text("正在保存附件到本机…")
+        if (unsavedId != null || quickText != null) Text("正在保存本机草稿…")
         status?.let { Text(it) }
         TextButton(onClick = { scope.launch { sync() } }) { Text("重试同步") }
     }

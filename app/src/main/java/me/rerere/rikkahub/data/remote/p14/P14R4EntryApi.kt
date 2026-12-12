@@ -23,6 +23,16 @@ internal data class P14R4Entry(
     @SerialName("updated_at") val updatedAt: String,
     @SerialName("conversation_id") val conversationId: String? = null,
     val tags: List<P14R4Tag> = emptyList(),
+    val attachments: List<P14R4Attachment> = emptyList(),
+)
+@Serializable
+internal data class P14R4Attachment(
+    @SerialName("attachment_id") val id: String,
+    val kind: String,
+    @SerialName("mime_type") val mimeType: String,
+    @SerialName("file_name") val fileName: String,
+    @SerialName("byte_size") val byteSize: Long,
+    @SerialName("duration_ms") val durationMs: Long? = null,
 )
 @Serializable
 internal data class P14R4EntryPage(val items: List<P14R4Entry>, @SerialName("has_more") val hasMore: Boolean)
@@ -38,7 +48,7 @@ internal data class P14R4EntryPatch(
 internal class P14R4HttpFailure(val status: Int) : IOException("P14 request failed: HTTP $status")
 
 /** Device-only transport; timestamps stay opaque, with their original precision. */
-internal class P14R4EntryApi(http: OkHttpClient, baseUrl: String, private val deviceToken: String) {
+internal class P14R4EntryApi(http: OkHttpClient, baseUrl: String, private val deviceToken: String) : P14R4MediaTransport {
     private val json = Json { ignoreUnknownKeys = true }
     private val client = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
     private val root = baseUrl.trimEnd('/').toHttpUrl().also {
@@ -81,11 +91,62 @@ internal class P14R4EntryApi(http: OkHttpClient, baseUrl: String, private val de
     suspend fun entry(id: String): P14R4Entry = json.decodeFromString(call(route(id).build().toString()))
     suspend fun patch(id: String, patch: P14R4EntryPatch): P14R4Entry = json.decodeFromString(
         call(route(id).build().toString(), json.encodeToString(patch)))
-    private suspend fun call(url: String, payload: String? = null, method: String = "PATCH"): String = withContext(Dispatchers.IO) {
+    private fun mediaRoute(vararg segments: String) = root.newBuilder().apply {
+        if (root.pathSegments.lastOrNull() != "v1") addPathSegment("v1")
+        segments.forEach { require(it.isNotBlank() && it != "." && it != ".."); addPathSegment(it) }
+    }
+    override suspend fun create(command: P14R4CreateEntry): P14R4Entry = json.decodeFromString(call(
+        mediaRoute("corpus", "entries").build().toString(), buildJsonObject {
+            put("client_operation_id", command.operationId); put("entry_id", command.id)
+            put("title", command.title); put("body_text", command.body); put("auto_tag", true)
+        }.toString(), "POST"))
+    override suspend fun bind(item: P14R4MediaItem): P14R4Entry = json.decodeFromString(call(
+        mediaRoute("entries", requireNotNull(item.entryId), "attachments", item.id).build().toString(),
+        buildJsonObject { put("client_operation_id", p14MediaOperation("bind", item.id)) }.toString(), "POST"))
+    override suspend fun detach(item: P14R4MediaItem): P14R4Entry = json.decodeFromString(rawCall(
+        mediaRoute("entries", requireNotNull(item.entryId), "attachments", item.id).addQueryParameter("client_operation_id", p14MediaOperation("detach", item.id)).build().toString(), "DELETE", null))
+    override suspend fun upload(item: P14R4MediaItem) = withContext(Dispatchers.IO) {
+        val file = java.io.File(java.net.URI(requireNotNull(item.locator)))
+        require(file.isFile && file.length() == item.bytes)
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input -> val buffer = ByteArray(1024 * 1024); while (true) { val count = input.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) } }
+        require(digest.digest().joinToString("") { "%02x".format(it) } == item.sha256) { "Local attachment changed" }
+        val metadata = json.parseToJsonElement(call(mediaRoute("attachments").build().toString(), buildJsonObject {
+            put("attachment_id", item.id); put("kind", item.kind); put("mime_type", item.mime)
+            put("file_name", item.name); put("byte_size", item.bytes); put("sha256", item.sha256)
+            item.durationMs?.let { put("duration_ms", it) }
+        }.toString(), "POST")).jsonObject
+        require(metadata["attachment_id"]?.jsonPrimitive?.content == item.id)
+        var offset = metadata["received_bytes"]!!.jsonPrimitive.long
+        require(offset in 0..item.bytes)
+        while (offset < item.bytes) {
+            val old = offset
+            val response = try {
+                rawCall(mediaRoute("attachments", item.id, "content").addQueryParameter("offset", offset.toString()).build().toString(), "PUT",
+                    P14R4FileSliceRequestBody(file, offset, minOf(1024 * 1024L, item.bytes - offset)))
+            } catch (failure: P14R4HttpFailure) {
+                if (failure.status != 409) throw failure
+                rawCall(mediaRoute("attachments", item.id).build().toString(), "GET", null)
+            }
+            offset = json.parseToJsonElement(response).jsonObject["received_bytes"]!!.jsonPrimitive.long
+            require(offset > old && offset <= item.bytes) { "Upload did not advance" }
+        }
+    }
+    suspend fun download(id: String, destination: java.io.File): java.io.File = withContext(Dispatchers.IO) {
+        val temporary = java.io.File(destination.path + ".part")
+        val request = Request.Builder().url(mediaRoute("attachments", id, "content").build()).header("Authorization", "Bearer $deviceToken").build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw P14R4HttpFailure(response.code)
+            temporary.outputStream().use { output -> response.body.byteStream().use { it.copyTo(output) } }
+        }
+        check(temporary.renameTo(destination))
+        destination
+    }
+    private suspend fun call(url: String, payload: String? = null, method: String = "PATCH"): String =
+        rawCall(url, if (payload == null) "GET" else method, payload?.toRequestBody("application/json".toMediaType()))
+    private suspend fun rawCall(url: String, method: String, body: okhttp3.RequestBody?): String = withContext(Dispatchers.IO) {
         val request = Request.Builder().url(url).header("Authorization", "Bearer $deviceToken")
-            .header("Accept", "application/json").apply {
-                if (payload != null) method(method, payload.toRequestBody("application/json".toMediaType()))
-            }.build()
+            .header("Accept", "application/json").method(method, body).build()
         client.newCall(request).execute().use {
             if (!it.isSuccessful) throw P14R4HttpFailure(it.code)
             it.body.string()
