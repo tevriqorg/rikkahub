@@ -67,6 +67,7 @@ import me.rerere.rikkahub.data.remote.p14.P14RemoteAttachmentTransformer
 import me.rerere.rikkahub.data.remote.p14.P14RemoteControlClient
 import me.rerere.rikkahub.data.remote.p14.P14RuntimeAccess
 import me.rerere.rikkahub.data.remote.p14.P14ProductRepository
+import me.rerere.rikkahub.data.remote.p14.p14HistoryAttachmentRefs
 import me.rerere.rikkahub.data.remote.p14.P14ChatRecovery
 import me.rerere.rikkahub.data.remote.p14.P14ProductDatabase
 import me.rerere.rikkahub.data.remote.p14.mergeP14DurableFinals
@@ -491,14 +492,20 @@ class ChatService(
                 val isP14Remote = selectedModel?.modelId == "p14-hermes"
                 queued.replyToMessageId?.let { targetMessageId ->
                     check(isP14Remote) { "Reply is currently supported only by P14 Remote" }
-                    val durableTarget = p14ProductRepository.message(targetMessageId.toString())
+                    val adopted = p14ProductRepository.nativeResumeBindingId(conversationId.toString(),
+                        selectedModel?.findProvider(settings.providers)?.id?.toString())
+                    val durableTarget = if (adopted != null)
+                        requireNotNull(p14ProductRepository.historicalMessageTarget(conversationId.toString(), targetMessageId)) {
+                            "P14 reply target is not in the adopted conversation"
+                        }
+                    else p14ProductRepository.message(targetMessageId.toString())
                     check(durableTarget?.tombstone != true) { "Cannot reply to a deleted P14 message" }
                     val localTarget = currentConversation.currentMessages.firstOrNull { it.id == targetMessageId }
                     val sourceText = durableTarget?.bodyText?.takeIf { it.isNotBlank() }
                         ?: localTarget?.toText().orEmpty()
                     check(sourceText.isNotBlank()) { "Reply target is not available locally" }
                     processedContent = processedContent.withP14ReplyContext(
-                        targetMessageId = targetMessageId,
+                        targetMessageId = durableTarget?.messageId ?: targetMessageId.toString(),
                         sourceRevision = durableTarget?.revision ?: 1,
                         sourceText = sourceText,
                     )
@@ -1491,20 +1498,34 @@ class ChatService(
                 .joinToString("\n") { it.text }.trim()
             check(text.isNotBlank()) { "P14 Remote message edit requires text" }
 
+            val wireMessageId = if (remote.adopted)
+                requireNotNull(p14ProductRepository.historicalMessageTarget(conversationId.toString(), messageId)) {
+                    "P14 edit target is not in the adopted conversation"
+                }.messageId else messageId.toString()
             val state = p14RemoteControlClient.getMessageState(
-                remote.provider, remote.conversationId, messageId
+                remote.provider, remote.conversationId, wireMessageId
             )
             check(!state.deleted) { "P14 Remote message is already deleted" }
             if (state.bodyText != text) {
                 p14RemoteControlClient.editMessage(
-                    remote.provider, remote.conversationId, messageId, state.revision, text
+                    remote.provider, remote.conversationId, wireMessageId, state.revision, text
                 )
             }
 
+            val historyText = original.parts.filterIsInstance<UIMessagePart.Text>()
+                .firstOrNull { listOf(it).p14HistoryAttachmentRefs().isNotEmpty() }
+            val keptParts = if (historyText?.metadata == null) processedParts else {
+                val firstText = processedParts.indexOfFirst { it is UIMessagePart.Text }
+                processedParts.mapIndexed { index, part ->
+                    if (index == firstText && part is UIMessagePart.Text)
+                        part.copy(metadata = JsonObject(historyText.metadata.orEmpty() + part.metadata.orEmpty()))
+                    else part
+                }
+            }
             val updated = currentConversation.copy(
                 messageNodes = currentConversation.messageNodes.map { node ->
                     node.copy(messages = node.messages.map { message ->
-                        if (message.id == messageId) message.copy(parts = processedParts) else message
+                        if (message.id == messageId) message.copy(parts = keptParts) else message
                     })
                 }
             )
@@ -1623,12 +1644,16 @@ class ChatService(
         if (remote != null) {
             check("delete" in p14RemoteRepository.manifest(remote.provider).messageCapabilities) { "P14 Manifest disabled delete" }
             check(target.role == MessageRole.USER) { "P14 Remote can delete only your own messages" }
+            val wireMessageId = if (remote.adopted)
+                requireNotNull(p14ProductRepository.historicalMessageTarget(conversationId.toString(), messageId)) {
+                    "P14 delete target is not in the adopted conversation"
+                }.messageId else messageId.toString()
             val state = p14RemoteControlClient.getMessageState(
-                remote.provider, remote.conversationId, messageId
+                remote.provider, remote.conversationId, wireMessageId
             )
             if (!state.deleted) {
                 p14RemoteControlClient.deleteMessage(
-                    remote.provider, remote.conversationId, messageId, state.revision
+                    remote.provider, remote.conversationId, wireMessageId, state.revision
                 )
             }
         }
@@ -1677,7 +1702,7 @@ class ChatService(
     }
 
     private fun List<UIMessagePart>.withP14ReplyContext(
-        targetMessageId: Uuid,
+        targetMessageId: String,
         sourceRevision: Int,
         sourceText: String,
     ): List<UIMessagePart> {
@@ -1691,7 +1716,7 @@ class ChatService(
         val merged = buildJsonObject {
             part.metadata?.forEach { (key, value) -> put(key, value) }
             put(P14_REPLY_METADATA_KEY, buildJsonObject {
-                put("message_id", targetMessageId.toString())
+                put("message_id", targetMessageId)
                 put("quote", buildJsonObject {
                     put("text", quoteText)
                     put("source_revision", sourceRevision)
@@ -1714,7 +1739,11 @@ class ChatService(
     private data class P14RemoteMutationContext(
         val provider: ProviderSetting.OpenAI,
         val conversationId: String,
+        val adopted: Boolean = false,
     )
+
+    internal suspend fun materializeP14HistoricalAttachment(conversationId: Uuid, messageId: Uuid, attachmentId: String) =
+        p14ProductRepository.materializeHistoricalAttachment(conversationId.toString(), messageId, attachmentId)
 
     private suspend fun resolveP14RemoteMutationContext(
         conversationId: Uuid,
@@ -1728,6 +1757,8 @@ class ChatService(
         val configured = model.findProvider(settings.providers) as? ProviderSetting.OpenAI
             ?: error("P14 Remote requires an OpenAI-compatible provider")
         val provider = p14RuntimeAccess.prepare(configured)
+        val adopted = p14ProductRepository.nativeResumeId(conversationId.toString(), provider.id.toString())
+        if (adopted != null) return P14RemoteMutationContext(provider, adopted, adopted = true)
         val binding = p14RemoteControlClient.resolveSession(provider, conversationId.toString())
         return P14RemoteMutationContext(provider, binding.conversationId)
     }

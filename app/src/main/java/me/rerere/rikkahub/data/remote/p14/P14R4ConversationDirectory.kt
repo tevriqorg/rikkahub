@@ -32,6 +32,7 @@ internal data class P14R4HistoryMessage(
     @SerialName("body_text") val body: String,
     val tombstone: Boolean,
     val attachments: List<P14R4Attachment> = emptyList(),
+    val revision: Int? = null,
 )
 
 @Serializable
