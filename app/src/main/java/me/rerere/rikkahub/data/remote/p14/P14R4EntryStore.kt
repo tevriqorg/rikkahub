@@ -28,6 +28,7 @@ internal class P14R4EntryStore(private val read: () -> String?, private val writ
     private val json = Json { ignoreUnknownKeys = true }
     private fun load(): List<P14R4LocalEntry> = read()?.let { json.decodeFromString(it) } ?: emptyList()
     fun entries(): List<P14R4LocalEntry> = synchronized(diskLock) { load() }
+    fun hasRetryableDelivery(): Boolean = entries().any { !it.conflict && (it.dirty || it.pending != null) }
     private fun change(block: (List<P14R4LocalEntry>) -> List<P14R4LocalEntry>) = synchronized(diskLock) {
         write(json.encodeToString(block(load())))
     }

@@ -20,6 +20,7 @@ class P14R4EntryStoreTest {
         var sent: P14R4EntryPatch? = null
         try { first.flush { _, request -> sent = request; throw IOException("offline") } } catch (_: IOException) { }
         val restored = disk.open()
+        assertTrue(restored.hasRetryableDelivery())
         assertNull(restored.entries().single().server.conversationId)
         assertEquals("离线内容", restored.entries().single().draftBody)
         restored.flush { _, request ->
@@ -29,6 +30,7 @@ class P14R4EntryStoreTest {
         }
         assertFalse(disk.open().entries().single().dirty)
         assertNull(disk.open().entries().single().pending)
+        assertFalse(disk.open().hasRetryableDelivery())
     }
     @Test fun conflictAndRefreshNeverOverwriteLocalOrResendAutomatically() = runTest {
         val disk = Disk()
@@ -40,6 +42,7 @@ class P14R4EntryStoreTest {
         restored.flush { _, _ -> fail("Conflict must not be retried without explicit resolution"); entry() }
         val row = restored.entries().single()
         assertTrue(row.conflict)
+        assertFalse(restored.hasRetryableDelivery())
         assertEquals("保留", row.draftBody)
         assertEquals(version, row.pending!!.expectedUpdatedAt)
     }

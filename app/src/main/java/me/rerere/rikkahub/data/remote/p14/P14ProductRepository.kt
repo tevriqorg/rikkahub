@@ -416,7 +416,16 @@ internal class P14ProductRepository(
         }
     }
 
-    suspend fun hasPendingDelivery():Boolean = dao.pendingOutbox().isNotEmpty()
+    suspend fun hasPendingDelivery(): Boolean {
+        if (dao.pendingOutbox().isNotEmpty()) return true
+        return withContext(Dispatchers.IO) {
+            val connection = credentialStore.activeConnection() ?: return@withContext false
+            if (!P14R4CapabilityGate.open(appContext, connection).confirmed()) return@withContext false
+            // Keep WorkManager retries scheduled after optional R4 delivery fails, without
+            // preventing legacy replay/outbox from completing on every pass.
+            runCatching { P14R4EntryStore.open(appContext, connection).hasRetryableDelivery() }.getOrDefault(true)
+        }
+    }
 
     /** Explicit policy-gated Location Observation: never a user Entry or Inbox Notification. */
     suspend fun acceptLocationObservation(latitude:Double,longitude:Double,accuracyM:Double?,permissionState:String="foreground"):String = withContext(Dispatchers.IO) {
