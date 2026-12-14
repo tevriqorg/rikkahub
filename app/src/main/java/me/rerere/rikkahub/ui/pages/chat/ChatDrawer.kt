@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import androidx.activity.ComponentActivity
+import android.content.Intent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DrawerState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
@@ -49,7 +51,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.compose.collectAsLazyPagingItems
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -62,6 +67,7 @@ import me.rerere.hugeicons.stroke.FolderAdd
 import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.ImageToVideo
 import me.rerere.hugeicons.stroke.InLove
+import me.rerere.hugeicons.stroke.Notification01
 import me.rerere.hugeicons.stroke.LanguageCircle
 import me.rerere.hugeicons.stroke.LookTop
 import me.rerere.hugeicons.stroke.PencilEdit01
@@ -73,18 +79,26 @@ import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.TransactionHistory
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.ui.activity.P14WorkspaceNavigation
+import me.rerere.rikkahub.ui.activity.P14InboxActivity
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.data.remote.p14.P14R4CapabilityGate
+import me.rerere.rikkahub.data.remote.p14.P14R4ConversationDirectory
+import me.rerere.rikkahub.data.remote.p14.P14R4ConversationSummary
+import me.rerere.rikkahub.data.remote.p14.P14R4DrawerDirectory
+import me.rerere.rikkahub.data.remote.p14.P14R4EntryApi
+import me.rerere.rikkahub.data.remote.p14.P14RuntimeCredentialStore
+import okhttp3.OkHttpClient
 import me.rerere.rikkahub.ui.components.ai.AssistantPicker
 import me.rerere.rikkahub.ui.components.ui.BackupReminderCard
 import me.rerere.rikkahub.ui.components.ui.Greeting
 import me.rerere.rikkahub.ui.components.ui.RabbitLoadingIndicator
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
-import me.rerere.rikkahub.ui.components.ui.UpdateCard
 import androidx.compose.ui.draw.clip
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.context.Navigator
@@ -107,17 +121,60 @@ fun ChatDrawerContent(
     vm: ChatVM,
     settings: Settings,
     current: Conversation,
+    workspaceDrawer: DrawerState? = null,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val isPlayStore = rememberIsPlayStoreVersion()
     val repo = koinInject<ConversationRepository>()
+    val p14Product = remember { me.rerere.rikkahub.data.remote.p14.P14ProductRepository(context, OkHttpClient()) }
 
     val activity = context as ComponentActivity
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
 
     val conversations = drawerVm.conversations.collectAsLazyPagingItems()
+    val p14Workspace = me.rerere.rikkahub.ui.activity.rememberP14R4Workspace()
+    val p14Scope by drawerVm.p14Scope.collectAsStateWithLifecycle()
+    LaunchedEffect(p14Workspace) { if (!p14Workspace) drawerVm.setP14Scope("all") }
+    val loadP14Directory = p14Workspace && (workspaceDrawer?.isOpen != false)
+    val p14DirectoryHttp = remember { OkHttpClient() }
+    var remoteDirectory by remember(p14Scope, loadP14Directory) { mutableStateOf<P14R4DrawerDirectory?>(null) }
+    var remoteReader by remember(p14Scope, loadP14Directory) { mutableStateOf<P14R4ConversationDirectory?>(null) }
+    var remoteError by remember(p14Scope, loadP14Directory) { mutableStateOf(false) }
+    var remoteRetry by remember { mutableStateOf(0) }
+    var remoteExpanded by remember(p14Scope, loadP14Directory) { mutableStateOf(false) }
+    var remoteSelection by remember(p14Scope, loadP14Directory) { mutableStateOf<P14R4ConversationSummary?>(null) }
+    LaunchedEffect(loadP14Directory, p14Scope, remoteRetry, settings) {
+        if (!loadP14Directory) return@LaunchedEffect
+        remoteReader = null
+        remoteDirectory = null
+        remoteSelection = null
+        remoteError = false
+        try {
+            val reader = withContext(Dispatchers.IO) {
+                val connection = P14RuntimeCredentialStore(context).activeConnection() ?: return@withContext null
+                if (!P14R4CapabilityGate.open(context, connection).confirmed()) return@withContext null
+                val api = P14R4EntryApi(p14DirectoryHttp, connection.baseUrl, connection.bearerToken)
+                P14R4ConversationDirectory(api::conversationDirectory, api::conversationHistory)
+            } ?: return@LaunchedEffect
+            val loaded = reader.directory(p14Scope)
+            remoteDirectory = loaded
+            remoteReader = reader
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { remoteError = true }
+    }
+    val selectedHistory = remoteSelection
+    val historyReader = remoteReader
+    if (selectedHistory != null && historyReader != null) {
+        P14R4SyncedHistoryDialog(selectedHistory, historyReader,
+            onContinue = {
+                val id = p14Product.adoptR4Conversation(selectedHistory.id, settings, repo)
+                remoteSelection = null
+                workspaceDrawer?.close()
+                navigateToChatPage(navController, id)
+            }, onClose = { remoteSelection = null })
+    }
     val folders by drawerVm.folders.collectAsStateWithLifecycle()
     val selectedFolderId by drawerVm.selectedFolderId.collectAsStateWithLifecycle()
     val memoryDreaming by drawerVm.memoryDreaming.collectAsStateWithLifecycle()
@@ -141,17 +198,6 @@ fun ChatDrawerContent(
         initialValue = emptyMap(),
     )
 
-    // 昵称编辑状态
-    val nicknameEditState = useEditState<String> { newNickname ->
-        vm.updateSettings {
-            it.copy(
-                displaySetting = it.displaySetting.copy(
-                    userNickname = newNickname
-                )
-            )
-        }
-    }
-
     // 移动对话状态
     var showMoveToAssistantSheet by remember { mutableStateOf(false) }
     var conversationToMove by remember { mutableStateOf<Conversation?>(null) }
@@ -168,21 +214,9 @@ fun ChatDrawerContent(
     // Menu popup 状态
     var showMenuPopup by remember { mutableStateOf(false) }
 
-    val updateCheckDisabledUntil = settings.displaySetting.updateCheckDisabledUntilEpochMillis
-    var updateChecksEnabled by remember(updateCheckDisabledUntil) {
-        mutableStateOf(updateCheckDisabledUntil <= System.currentTimeMillis())
-    }
-    LaunchedEffect(updateCheckDisabledUntil) {
-        while (true) {
-            val remaining = updateCheckDisabledUntil - System.currentTimeMillis()
-            if (remaining <= 0) {
-                updateChecksEnabled = true
-                break
-            }
-            updateChecksEnabled = false
-            delay(minOf(remaining, 60 * 60 * 1_000L))
-        }
-    }
+    // P14 owns its APK signing and release track. Do not surface upstream
+    // RikkaHub update banners in the customized Android client: upstream
+    // packages do not preserve this fork's identity or product behavior.
 
     ModalDrawerSheet(
         modifier = Modifier.width(300.dp)
@@ -191,73 +225,28 @@ fun ChatDrawerContent(
             modifier = Modifier.padding(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (updateChecksEnabled && !isPlayStore) {
-                UpdateCard(vm)
-            }
+            RikkaHubDrawerIdentity(
+                settings = settings,
+                onUpdateSettings = { transform -> vm.updateSettings(transform) },
+            )
+
+            RikkaHubPrimaryDrawerActions(
+                onHistory = { navController.navigate(Screen.History) },
+                onSearch = { navController.navigate(Screen.MessageSearch) },
+                onInbox = {
+                    scope.launch {
+                        workspaceDrawer?.close()
+                        P14WorkspaceNavigation.openInbox(context)
+                    }
+                },
+                onNotifications = { context.startActivity(Intent(context, P14InboxActivity::class.java)) },
+                showNotifications = !p14Workspace,
+            )
 
             BackupReminderCard(
                 settings = settings,
                 onClick = { navController.navigate(Screen.Backup) },
             )
-
-            // 用户头像和昵称自定义区域
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                UIAvatar(
-                    name = settings.displaySetting.userNickname.ifBlank { stringResource(R.string.user_default_name) },
-                    value = settings.displaySetting.userAvatar,
-                    onUpdate = { newAvatar ->
-                        vm.updateSettings {
-                            it.copy(
-                                displaySetting = it.displaySetting.copy(
-                                    userAvatar = newAvatar
-                                )
-                            )
-                        }
-                    },
-                    modifier = Modifier.size(50.dp),
-                )
-
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = settings.displaySetting.userNickname.ifBlank { stringResource(R.string.user_default_name) },
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.clickable {
-                                nicknameEditState.open(settings.displaySetting.userNickname)
-                            }
-                        )
-
-                        Icon(
-                            imageVector = HugeIcons.PencilEdit01,
-                            contentDescription = "Edit",
-                            modifier = Modifier
-                                .onClick {
-                                    nicknameEditState.open(settings.displaySetting.userNickname)
-                                }
-                                .size(LocalTextStyle.current.fontSize.toDp())
-                        )
-                    }
-                    Greeting(
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
-            }
-
-            DrawerActions(navController = navController)
 
             Row(
                 modifier = Modifier
@@ -292,8 +281,101 @@ fun ChatDrawerContent(
                 )
             }
 
+            if (p14Workspace) Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf("all" to "全部对话", "entry" to "记录", "free" to "自由").forEach { (id, label) ->
+                    val active = p14Scope == id
+                    Surface(
+                        shape = CircleShape,
+                        color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        onClick = {
+                            drawerVm.setP14Scope(id)
+                            scope.launch { conversationListState.scrollToItem(0) }
+                        },
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+            }
+            val remoteRows = remoteDirectory?.conversations.orEmpty()
+            val leadingRemote = if (remoteExpanded) remoteRows else remoteRows.take(4)
+            val remoteToggle = remoteRows.size > 4 || remoteDirectory?.possiblyTruncated == true
+            val leadingCount = if (remoteError) 1 else if (remoteRows.isEmpty()) 0
+                else 1 + leadingRemote.size + (if (remoteToggle) 1 else 0)
             ConversationList(
                 current = current,
+                leadingCount = leadingCount,
+                leadingRows = {
+                    if (remoteError) {
+                        item("p14-remote-retry") {
+                            TextButton(
+                                onClick = { remoteRetry++ },
+                                modifier = Modifier.padding(horizontal = 8.dp),
+                            ) { Text("P14 历史暂不可用，重试") }
+                        }
+                    } else if (remoteRows.isNotEmpty()) {
+                        item("p14-remote-header") {
+                            Text(
+                                text = "P14 同步历史",
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        items(leadingRemote, key = { "p14-remote:${it.id}" }) { summary ->
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                onClick = { remoteSelection = summary },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = summary.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = if (summary.entryId == null) "自由对话" else "关联记录",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(start = 8.dp),
+                                    )
+                                }
+                            }
+                        }
+                        if (remoteToggle) item("p14-remote-toggle") {
+                            Column(modifier = Modifier.padding(horizontal = 8.dp)) {
+                                if (remoteRows.size > 4) TextButton(onClick = { remoteExpanded = !remoteExpanded }) {
+                                    Text(if (remoteExpanded) "收起同步历史" else "展开同步历史")
+                                }
+                                if (remoteDirectory?.possiblyTruncated == true) {
+                                    Text(
+                                        text = "服务器可能还有更早记录",
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
                 conversations = conversations,
                 conversationJobs = conversationJobs.keys,
                 listState = conversationListState,
@@ -436,7 +518,7 @@ fun ChatDrawerContent(
 
                 DrawerAction(
                     icon = {
-                        Icon(HugeIcons.Settings03, null)
+                        Icon(HugeIcons.Settings03, stringResource(R.string.settings))
                     },
                     label = { Text(stringResource(R.string.settings)) },
                     onClick = {
@@ -445,45 +527,6 @@ fun ChatDrawerContent(
                 )
             }
         }
-    }
-
-    // 昵称编辑对话框
-    nicknameEditState.EditStateContent { nickname, onUpdate ->
-        AlertDialog(
-            onDismissRequest = {
-                nicknameEditState.dismiss()
-            },
-            title = {
-                Text(stringResource(R.string.chat_page_edit_nickname))
-            },
-            text = {
-                OutlinedTextField(
-                    value = nickname,
-                    onValueChange = onUpdate,
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    placeholder = { Text(stringResource(R.string.chat_page_nickname_placeholder)) }
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        nicknameEditState.confirm()
-                    }
-                ) {
-                    Text(stringResource(R.string.chat_page_save))
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        nicknameEditState.dismiss()
-                    }
-                ) {
-                    Text(stringResource(R.string.chat_page_cancel))
-                }
-            }
-        )
     }
 
     // 移动到文件夹 Bottom Sheet
@@ -720,36 +763,37 @@ fun ChatDrawerContent(
 }
 
 @Composable
-private fun DrawerActions(navController: Navigator) {
+internal fun RikkaHubPrimaryDrawerActions(
+    onHistory: () -> Unit,
+    onSearch: () -> Unit,
+    onInbox: () -> Unit,
+    onNotifications: () -> Unit,
+    showNotifications: Boolean = true,
+) {
     Column {
-        // 历史记录入口，行尾是搜索入口
         DrawerEntry(
             icon = HugeIcons.TransactionHistory,
             text = stringResource(R.string.chat_page_history),
-            onClick = { navController.navigate(Screen.History) },
+            onClick = onHistory,
             trailingIcon = HugeIcons.Search01,
             trailingDescription = stringResource(R.string.chat_page_search_chats),
-            onTrailingClick = { navController.navigate(Screen.MessageSearch) },
+            onTrailingClick = onSearch,
         )
-
-        // 媒体创作入口
         DrawerEntry(
-            icon = HugeIcons.ImageToVideo,
-            text = stringResource(R.string.media_creation_title),
-            onClick = { navController.navigate(Screen.MediaCreationSessions) },
+            icon = HugeIcons.Folder01,
+            text = "收集箱",
+            onClick = onInbox,
         )
-
-        // 翻译入口
-        DrawerEntry(
-            icon = HugeIcons.LanguageCircle,
-            text = stringResource(R.string.chat_page_menu_ai_translator),
-            onClick = { navController.navigate(Screen.Translator) },
+        if (showNotifications) DrawerEntry(
+            icon = HugeIcons.Notification01,
+            text = "通知",
+            onClick = onNotifications,
         )
     }
 }
 
 @Composable
-private fun DrawerEntry(
+internal fun DrawerEntry(
     icon: ImageVector,
     text: String,
     onClick: () -> Unit,
@@ -1077,4 +1121,112 @@ private fun AssistantItem(
             }
         }
     }
+}
+
+/** Shared native RikkaHub avatar/nickname block for Chat and Entry surfaces. */
+@Composable
+internal fun RikkaHubDrawerIdentity(
+    settings: Settings,
+    onUpdateSettings: ((Settings) -> Settings) -> Unit,
+) {
+    val nicknameEditState = useEditState<String> { newNickname ->
+        onUpdateSettings {
+            it.copy(displaySetting = it.displaySetting.copy(userNickname = newNickname))
+        }
+    }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                UIAvatar(
+                    name = settings.displaySetting.userNickname.ifBlank { stringResource(R.string.user_default_name) },
+                    value = settings.displaySetting.userAvatar,
+                    onUpdate = { newAvatar ->
+                        onUpdateSettings {
+                            it.copy(
+                                displaySetting = it.displaySetting.copy(
+                                    userAvatar = newAvatar
+                                )
+                            )
+                        }
+                    },
+                    modifier = Modifier.size(50.dp),
+                )
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = settings.displaySetting.userNickname.ifBlank { stringResource(R.string.user_default_name) },
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.clickable {
+                                nicknameEditState.open(settings.displaySetting.userNickname)
+                            }
+                        )
+
+                        Icon(
+                            imageVector = HugeIcons.PencilEdit01,
+                            contentDescription = "Edit",
+                            modifier = Modifier
+                                .onClick {
+                                    nicknameEditState.open(settings.displaySetting.userNickname)
+                                }
+                                .size(LocalTextStyle.current.fontSize.toDp())
+                        )
+                    }
+                    Greeting(
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+
+    // 昵称编辑对话框
+    nicknameEditState.EditStateContent { nickname, onUpdate ->
+        AlertDialog(
+            onDismissRequest = {
+                nicknameEditState.dismiss()
+            },
+            title = {
+                Text(stringResource(R.string.chat_page_edit_nickname))
+            },
+            text = {
+                OutlinedTextField(
+                    value = nickname,
+                    onValueChange = onUpdate,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text(stringResource(R.string.chat_page_nickname_placeholder)) }
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        nicknameEditState.confirm()
+                    }
+                ) {
+                    Text(stringResource(R.string.chat_page_save))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        nicknameEditState.dismiss()
+                    }
+                ) {
+                    Text(stringResource(R.string.chat_page_cancel))
+                }
+            }
+        )
+    }
+
 }

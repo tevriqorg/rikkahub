@@ -66,6 +66,15 @@ import me.rerere.rikkahub.data.ai.transformers.WorkspaceReminderTransformer
 import me.rerere.rikkahub.data.remote.p14.P14RemoteAttachmentTransformer
 import me.rerere.rikkahub.data.remote.p14.P14RemoteControlClient
 import me.rerere.rikkahub.data.remote.p14.P14RuntimeAccess
+import me.rerere.rikkahub.data.remote.p14.P14ProductRepository
+import me.rerere.rikkahub.data.remote.p14.p14HistoryAttachmentRefs
+import me.rerere.rikkahub.data.remote.p14.P14ChatRecovery
+import me.rerere.rikkahub.data.remote.p14.P14ProductDatabase
+import me.rerere.rikkahub.data.remote.p14.mergeP14DurableFinals
+import me.rerere.rikkahub.data.remote.p14.recentP14Progress
+import me.rerere.rikkahub.data.remote.p14.P14RemoteWork
+import me.rerere.rikkahub.data.remote.p14.P14EffectiveManifest
+import me.rerere.rikkahub.data.remote.p14.P14RemoteRepository
 import me.rerere.rikkahub.data.event.AppEvent
 import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.data.datastore.Settings
@@ -104,6 +113,14 @@ import java.util.Locale
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatService"
+
+/** Only the P14 remote compatibility timeout means Hermes may still finish later. */
+internal fun isP14DeferredTimeout(error: Throwable): Boolean =
+    generateSequence(error) { it.cause }.take(8).any { cause ->
+        val text = cause.message.orEmpty()
+        text.contains("Hermes remote loop did not return", ignoreCase = true) ||
+            text.contains("timeout_error", ignoreCase = true)
+    }
 private const val P14_REPLY_METADATA_KEY = "p14_reply"
 private const val P14_REPLY_QUOTE_LIMIT = 20_000
 
@@ -218,6 +235,11 @@ class ChatService(
     private val p14RemoteAttachmentTransformer = P14RemoteAttachmentTransformer(filesManager, okHttpClient)
     private val p14RemoteControlClient = P14RemoteControlClient(okHttpClient)
     private val p14RuntimeAccess = P14RuntimeAccess(context, settingsStore, okHttpClient)
+    private val p14ProductRepository = P14ProductRepository(context, okHttpClient)
+    // Only requests paused by the known P14 asynchronous timeout may be
+    // unpaused automatically when the matching durable final is recovered.
+    private val p14DeferredTimeouts = java.util.Collections.synchronizedSet(mutableSetOf<Uuid>())
+    private val p14RemoteRepository = P14RemoteRepository(context, settingsStore, okHttpClient)
 
     private val sessionManager = ConversationSessionManager(
         scope = appScope,
@@ -337,6 +359,9 @@ class ChatService(
 
     // 引入会话配置之前创建的会话没有固定配置，加载时按助手当前的值补上，之后不再随助手变化。
     private suspend fun loadConversation(conversationId: Uuid): Conversation? {
+        // Close the crash window between P14 Room acceptance and RikkaHub chat save.
+        P14ChatRecovery(P14ProductDatabase.get(context).dao(), conversationRepo, settingsStore)
+            .restoreOne(conversationId)
         val conversation = conversationRepo.getConversationById(conversationId) ?: return null
         // settingsFlow 在启动初期还是占位值，固定配置必须基于真实设置
         val bound = conversation.bindConfig(settingsStore.awaitLoaded())
@@ -463,27 +488,54 @@ class ChatService(
                 val assistant = settings.getAssistantById(currentConversation.assistantId)
                     ?: settings.getCurrentAssistant()
                 var processedContent = preprocessUserInputParts(content, assistant)
+                val selectedModel = settings.getChatModelOf(currentConversation)
+                val isP14Remote = selectedModel?.modelId == "p14-hermes"
                 queued.replyToMessageId?.let { targetMessageId ->
-                    val remote = resolveP14RemoteMutationContext(
-                        conversationId, currentConversation, settings
-                    ) ?: error("Reply is currently supported only by P14 Remote")
-                    val target = p14RemoteControlClient.getMessageState(
-                        remote.provider, remote.conversationId, targetMessageId
-                    )
-                    check(!target.deleted) { "Cannot reply to a deleted P14 message" }
+                    check(isP14Remote) { "Reply is currently supported only by P14 Remote" }
+                    val adopted = p14ProductRepository.nativeResumeBindingId(conversationId.toString(),
+                        selectedModel?.findProvider(settings.providers)?.id?.toString())
+                    val durableTarget = if (adopted != null)
+                        requireNotNull(p14ProductRepository.historicalMessageTarget(conversationId.toString(), targetMessageId)) {
+                            "P14 reply target is not in the adopted conversation"
+                        }
+                    else p14ProductRepository.message(targetMessageId.toString())
+                    check(durableTarget?.tombstone != true) { "Cannot reply to a deleted P14 message" }
+                    val localTarget = currentConversation.currentMessages.firstOrNull { it.id == targetMessageId }
+                    val sourceText = durableTarget?.bodyText?.takeIf { it.isNotBlank() }
+                        ?: localTarget?.toText().orEmpty()
+                    check(sourceText.isNotBlank()) { "Reply target is not available locally" }
                     processedContent = processedContent.withP14ReplyContext(
-                        targetMessageId = targetMessageId,
-                        sourceRevision = target.revision,
-                        sourceText = target.bodyText,
+                        targetMessageId = durableTarget?.messageId ?: targetMessageId.toString(),
+                        sourceRevision = durableTarget?.revision ?: 1,
+                        sourceText = sourceText,
                     )
                 }
 
-                // 添加消息到列表
+                val userMessage = UIMessage(role = MessageRole.USER, parts = processedContent)
+                if (isP14Remote) {
+                    p14ProductRepository.nativeResumeBindingId(conversationId.toString(), selectedModel?.findProvider(settings.providers)?.id?.toString())
+                    // S0 acceptance: one P14-owned Room transaction persists the user mutation and Outbox
+                    // before any P14 network call is allowed to run.
+                    p14ProductRepository.acceptRikkaMessage(
+                        externalSessionId = conversationId.toString(),
+                        localConversationId = conversationId.toString(),
+                        message = userMessage,
+                        assistantId = currentConversation.assistantId.toString(),
+                        modelId = requireNotNull(selectedModel).id.toString(),
+                    )
+                    if (queued.replyToMessageId != null) {
+                        val configured = selectedModel?.findProvider(settings.providers) as? ProviderSetting.OpenAI
+                            ?: error("P14 Remote requires an OpenAI-compatible provider")
+                        val runtimeProvider = p14RuntimeAccess.prepare(configured)
+                        val manifest = p14RemoteRepository.manifest(runtimeProvider)
+                        check("reply" in manifest.messageCapabilities) { "P14 Manifest disabled reply" }
+                    }
+                    P14RemoteWork.enqueue(context)
+                }
+
+                // RikkaHub's normal conversation projection follows the durable P14 acceptance.
                 val newConversation = currentConversation.copy(
-                    messageNodes = currentConversation.messageNodes + UIMessage(
-                        role = MessageRole.USER,
-                        parts = processedContent,
-                    ).toMessageNode(),
+                    messageNodes = currentConversation.messageNodes + userMessage.toMessageNode(),
                 )
                 saveConversation(conversationId, newConversation)
                 session.submittingMessage = null
@@ -680,14 +732,24 @@ class ChatService(
         val initialConversation = getConversationFlow(conversationId).value
         // 模型、思考级别、搜索、工具等以会话上固定的配置为准
         val assistant = settings.getAssistantOf(initialConversation)
-        val remoteRuntime = assistant.runtimeMode == AssistantRuntimeMode.REMOTE
-        val generationAssistant = assistant.forGenerationRuntime()
         val model = settings.getChatModelOf(initialConversation)
             ?: throw IllegalStateException("No chat model selected")
+        val remoteRuntime = assistant.runtimeMode == AssistantRuntimeMode.REMOTE || model.modelId == "p14-hermes"
+        val resumeId = if (model.modelId == "p14-hermes") p14ProductRepository.nativeResumeId(conversationId.toString(), model.findProvider(settings.providers)?.id?.toString()) else null
+        val generationAssistant = (if (remoteRuntime) {
+            assistant.copy(runtimeMode = AssistantRuntimeMode.REMOTE).forGenerationRuntime()
+        } else {
+            assistant.forGenerationRuntime()
+        }).let { configured ->
+            if (resumeId == null) configured else configured.copy(customHeaders =
+                configured.customHeaders.filterNot { it.name.equals("X-P14-Conversation-ID", true) } +
+                    me.rerere.ai.provider.CustomHeader("X-P14-Conversation-ID", resumeId))
+        }
         val generationSettings = if (remoteRuntime && model.modelId == "p14-hermes") {
             val configured = model.findProvider(settings.providers) as? ProviderSetting.OpenAI
                 ?: error("P14 Remote requires an OpenAI-compatible provider")
             val runtimeProvider = p14RuntimeAccess.prepare(configured)
+            p14ProductRepository.ensureR4NativeConversation(conversationId.toString())
             settings.copy(providers = settings.providers.map { provider ->
                 if (provider.id == configured.id) runtimeProvider else provider
             })
@@ -745,7 +807,9 @@ class ChatService(
             val session = sessionManager.getOrCreate(conversationId)
             generationLoop.generateText(
                 settings = generationSettings,
-                model = model,
+                model = if (resumeId == null) model else model.copy(customHeaders =
+                    model.customHeaders.filterNot { it.name.equals("X-P14-Conversation-ID", true) } +
+                        me.rerere.ai.provider.CustomHeader("X-P14-Conversation-ID", resumeId)),
                 processingStatus = session.processingStatus,
                 messages = conversation.currentMessages.let {
                     if (messageRange != null) {
@@ -803,6 +867,9 @@ class ChatService(
             appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
             if (it is CancellationException) throw it
             sessionManager.get(conversationId)?.messageQueue?.pause()
+            if (remoteRuntime && model.modelId == "p14-hermes" && isP14DeferredTimeout(it)) {
+                p14DeferredTimeouts.add(conversationId)
+            }
 
             it.printStackTrace()
             addError(it, conversationId, title = context.getString(R.string.error_title_generation))
@@ -1420,6 +1487,7 @@ class ChatService(
         val remote = resolveP14RemoteMutationContext(conversationId, currentConversation, settings)
 
         if (remote != null) {
+            check("edit" in p14RemoteRepository.manifest(remote.provider).messageCapabilities) { "P14 Manifest disabled edit" }
             check(original.role == MessageRole.USER) { "P14 Remote can edit only your own messages" }
             check(!original.isContextCheckpoint) { "P14 Remote cannot edit a local context checkpoint" }
             check(
@@ -1430,20 +1498,34 @@ class ChatService(
                 .joinToString("\n") { it.text }.trim()
             check(text.isNotBlank()) { "P14 Remote message edit requires text" }
 
+            val wireMessageId = if (remote.adopted)
+                requireNotNull(p14ProductRepository.historicalMessageTarget(conversationId.toString(), messageId)) {
+                    "P14 edit target is not in the adopted conversation"
+                }.messageId else messageId.toString()
             val state = p14RemoteControlClient.getMessageState(
-                remote.provider, remote.conversationId, messageId
+                remote.provider, remote.conversationId, wireMessageId
             )
             check(!state.deleted) { "P14 Remote message is already deleted" }
             if (state.bodyText != text) {
                 p14RemoteControlClient.editMessage(
-                    remote.provider, remote.conversationId, messageId, state.revision, text
+                    remote.provider, remote.conversationId, wireMessageId, state.revision, text
                 )
             }
 
+            val historyText = original.parts.filterIsInstance<UIMessagePart.Text>()
+                .firstOrNull { listOf(it).p14HistoryAttachmentRefs().isNotEmpty() }
+            val keptParts = if (historyText?.metadata == null) processedParts else {
+                val firstText = processedParts.indexOfFirst { it is UIMessagePart.Text }
+                processedParts.mapIndexed { index, part ->
+                    if (index == firstText && part is UIMessagePart.Text)
+                        part.copy(metadata = JsonObject(historyText.metadata.orEmpty() + part.metadata.orEmpty()))
+                    else part
+                }
+            }
             val updated = currentConversation.copy(
                 messageNodes = currentConversation.messageNodes.map { node ->
                     node.copy(messages = node.messages.map { message ->
-                        if (message.id == messageId) message.copy(parts = processedParts) else message
+                        if (message.id == messageId) message.copy(parts = keptParts) else message
                     })
                 }
             )
@@ -1560,13 +1642,18 @@ class ChatService(
         val settings = settingsStore.awaitLoaded()
         val remote = resolveP14RemoteMutationContext(conversationId, currentConversation, settings)
         if (remote != null) {
+            check("delete" in p14RemoteRepository.manifest(remote.provider).messageCapabilities) { "P14 Manifest disabled delete" }
             check(target.role == MessageRole.USER) { "P14 Remote can delete only your own messages" }
+            val wireMessageId = if (remote.adopted)
+                requireNotNull(p14ProductRepository.historicalMessageTarget(conversationId.toString(), messageId)) {
+                    "P14 delete target is not in the adopted conversation"
+                }.messageId else messageId.toString()
             val state = p14RemoteControlClient.getMessageState(
-                remote.provider, remote.conversationId, messageId
+                remote.provider, remote.conversationId, wireMessageId
             )
             if (!state.deleted) {
                 p14RemoteControlClient.deleteMessage(
-                    remote.provider, remote.conversationId, messageId, state.revision
+                    remote.provider, remote.conversationId, wireMessageId, state.revision
                 )
             }
         }
@@ -1615,7 +1702,7 @@ class ChatService(
     }
 
     private fun List<UIMessagePart>.withP14ReplyContext(
-        targetMessageId: Uuid,
+        targetMessageId: String,
         sourceRevision: Int,
         sourceText: String,
     ): List<UIMessagePart> {
@@ -1629,7 +1716,7 @@ class ChatService(
         val merged = buildJsonObject {
             part.metadata?.forEach { (key, value) -> put(key, value) }
             put(P14_REPLY_METADATA_KEY, buildJsonObject {
-                put("message_id", targetMessageId.toString())
+                put("message_id", targetMessageId)
                 put("quote", buildJsonObject {
                     put("text", quoteText)
                     put("source_revision", sourceRevision)
@@ -1652,7 +1739,11 @@ class ChatService(
     private data class P14RemoteMutationContext(
         val provider: ProviderSetting.OpenAI,
         val conversationId: String,
+        val adopted: Boolean = false,
     )
+
+    internal suspend fun materializeP14HistoricalAttachment(conversationId: Uuid, messageId: Uuid, attachmentId: String) =
+        p14ProductRepository.materializeHistoricalAttachment(conversationId.toString(), messageId, attachmentId)
 
     private suspend fun resolveP14RemoteMutationContext(
         conversationId: Uuid,
@@ -1660,14 +1751,68 @@ class ChatService(
         settings: Settings,
     ): P14RemoteMutationContext? {
         val assistant = settings.getAssistantOf(conversation)
-        if (assistant.runtimeMode != AssistantRuntimeMode.REMOTE) return null
         val model = settings.getChatModelOf(conversation) ?: return null
+        if (assistant.runtimeMode != AssistantRuntimeMode.REMOTE && model.modelId != "p14-hermes") return null
         if (model.modelId != "p14-hermes") return null
         val configured = model.findProvider(settings.providers) as? ProviderSetting.OpenAI
             ?: error("P14 Remote requires an OpenAI-compatible provider")
         val provider = p14RuntimeAccess.prepare(configured)
+        val adopted = p14ProductRepository.nativeResumeId(conversationId.toString(), provider.id.toString())
+        if (adopted != null) return P14RemoteMutationContext(provider, adopted, adopted = true)
         val binding = p14RemoteControlClient.resolveSession(provider, conversationId.toString())
         return P14RemoteMutationContext(provider, binding.conversationId)
+    }
+
+    internal suspend fun getP14RemoteManifest(conversationId: Uuid): P14EffectiveManifest? {
+        val conversation = getConversationFlow(conversationId).value
+        val settings = settingsStore.awaitLoaded()
+        val model = settings.getChatModelOf(conversation) ?: return null
+        if (model.modelId != "p14-hermes") return null
+        val configured = model.findProvider(settings.providers) as? ProviderSetting.OpenAI
+            ?: return null
+        val provider = p14RuntimeAccess.prepare(configured)
+        return p14RemoteRepository.manifest(provider)
+    }
+
+    /**
+     * Foreground P14 Remote chats must converge with the durable Server even
+     * after OpenAI SSE times out or Android loses the connection. Do not start a
+     * second generation or insert mutable Hermes drafts as assistant answers.
+     */
+    internal suspend fun reconcileP14RemoteFinals(conversationId: Uuid): String? = withContext(Dispatchers.IO) {
+        val initial = getConversationFlow(conversationId).value
+        val settings = settingsStore.awaitLoaded()
+        if (settings.getChatModelOf(initial)?.modelId != "p14-hermes") return@withContext null
+        val dao = P14ProductDatabase.get(context).dao()
+        val binding = dao.conversationByLocalId(conversationId.toString()) ?: return@withContext null
+
+        // Replay is cursor-based, idempotent and local-first. If offline, still
+        // reconcile any already persisted final before returning.
+        runCatching { p14ProductRepository.replayActive() }
+        val rows = dao.listMessages(binding.conversationId)
+        val progress = recentP14Progress(rows, System.currentTimeMillis())
+        val session = sessionManager.get(conversationId)
+        if (session?.getJob()?.isActive == true) return@withContext progress
+
+        val current = getConversationFlow(conversationId).value
+        val merged = mergeP14DurableFinals(current, rows)
+        if (merged !== current && sessionManager.get(conversationId)?.getJob()?.isActive != true) {
+            saveConversation(conversationId, merged)
+            // A timeout is deferred completion, not an instruction to
+            // permanently disable future turns. Other pause causes are untouched.
+            if (p14DeferredTimeouts.remove(conversationId)) {
+                sessionManager.get(conversationId)?.messageQueue?.resume()
+                dispatchNextQueuedMessage(conversationId)
+            }
+            // Only the exact stale remote-timeout error is superseded by a
+            // later durable answer; unrelated provider errors remain visible.
+            _errors.update { errors -> errors.filterNot { err ->
+                err.conversationId == conversationId &&
+                    (err.error.message.orEmpty().contains("timeout_error",ignoreCase=true) ||
+                     err.error.message.orEmpty().contains("Hermes remote loop did not return",ignoreCase=true))
+            } }
+        }
+        progress
     }
 
     internal suspend fun getP14RemoteActivityStatusLines(conversationId: Uuid): List<String> {

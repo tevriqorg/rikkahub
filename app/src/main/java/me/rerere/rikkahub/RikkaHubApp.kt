@@ -1,6 +1,15 @@
 package me.rerere.rikkahub
 
 import android.app.Application
+import android.content.Context
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.gif.AnimatedImageDecoder
+import coil3.gif.GifDecoder
+import coil3.network.cachecontrol.CacheControlCacheStrategy
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.crossfade
+import coil3.svg.SvgDecoder
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -36,6 +45,14 @@ import me.rerere.rikkahub.di.viewModelModule
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.sync.BackupManager
+import me.rerere.rikkahub.data.remote.p14.P14ProductSyncRuntime
+import me.rerere.rikkahub.data.remote.p14.P14RemoteWork
+import me.rerere.rikkahub.data.remote.p14.P14ChatRecovery
+import me.rerere.rikkahub.data.remote.p14.P14ProductDatabase
+import me.rerere.rikkahub.data.remote.p14.P14LocationObservationScheduler
+import me.rerere.rikkahub.data.repository.ConversationRepository
+import okhttp3.OkHttpClient
+import org.koin.core.context.GlobalContext
 import me.rerere.rikkahub.data.sync.RestoreFailedException
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.service.MediaCreationService
@@ -58,7 +75,25 @@ const val WEB_SERVER_NOTIFICATION_CHANNEL_ID = "web_server"
 const val MEDIA_CREATION_NOTIFICATION_CHANNEL_ID = "media_creation"
 const val MEMORY_DREAM_NOTIFICATION_CHANNEL_ID = "memory_dream"
 
-class RikkaHubApp : Application() {
+// Coil's singleton factory is owned by Application, not a Compose Activity.
+// The P14 launcher may display attachment thumbnails before RouteActivity composes.
+class RikkaHubApp : Application(), SingletonImageLoader.Factory {
+    override fun newImageLoader(context: Context): ImageLoader = ImageLoader.Builder(context)
+        .crossfade(true)
+        .components {
+            add(OkHttpNetworkFetcherFactory(
+                callFactory = { GlobalContext.get().get<OkHttpClient>() },
+                cacheStrategy = { CacheControlCacheStrategy() },
+            ))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                add(AnimatedImageDecoder.Factory())
+            } else {
+                add(GifDecoder.Factory())
+            }
+            add(SvgDecoder.Factory(scaleToDensity = true))
+        }
+        .build()
+
     override fun onCreate() {
         super.onCreate()
         // Restore files and settings before eager Koin singletons or workers can access them.
@@ -79,6 +114,23 @@ class RikkaHubApp : Application() {
             workManagerFactory()
             modules(appModule, viewModelModule, dataSourceModule, repositoryModule)
         }
+        // P14 recovery is local-first: retry durable accepted work and then attach live sync.
+        val p14Http = GlobalContext.get().get<OkHttpClient>()
+        // Restore accepted P14 messages into the visible chat index without needing network.
+        GlobalContext.get().get<AppScope>().launch(Dispatchers.IO) {
+            runCatching {
+                val koin = GlobalContext.get()
+                P14ChatRecovery(
+                    P14ProductDatabase.get(this@RikkaHubApp).dao(),
+                    koin.get<ConversationRepository>(),
+                    koin.get<SettingsStore>(),
+                ).restoreAll()
+            }.onFailure { Log.e(TAG, "P14 local projection recovery failed", it) }
+        }
+        P14LocationObservationScheduler.configure(this)
+        P14RemoteWork.enqueue(this)
+        P14ProductSyncRuntime.start(this, p14Http)
+
         this.createNotificationChannel()
 
         // set cursor window size to 32MB

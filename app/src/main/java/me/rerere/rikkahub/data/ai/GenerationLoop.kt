@@ -394,7 +394,11 @@ class GenerationLoop(
                 addAll(assistant.customBodies)
                 addAll(model.customBodies)
             },
-            sessionId = (conversationId ?: Uuid.random()).toString(),
+            // Exact P14 adoption must fail closed on an older endpoint: never send a
+            // legacy local session hint that could silently create another conversation.
+            sessionId = if (model.modelId == "p14-hermes" &&
+                (assistant.customHeaders + model.customHeaders).any { it.name.equals("X-P14-Conversation-ID", true) })
+                null else (conversationId ?: Uuid.random()).toString(),
         )
         try {
             if (stream) {
