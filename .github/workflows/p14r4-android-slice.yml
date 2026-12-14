@@ -2,7 +2,9 @@ name: P14R4 Android slice
 
 on:
   push:
-    branches: [feat/p14r4-android-m2]
+    branches: [p14/remote, feat/p14r4-android-m2]
+  pull_request:
+    branches: [p14/remote]
   workflow_dispatch:
 
 permissions:

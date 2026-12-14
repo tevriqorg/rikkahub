@@ -1,13 +1,6 @@
 name: P14 Recovery Governance
 
 on:
-  pull_request:
-    branches:
-      - p14/remote
-  push:
-    branches:
-      - p14/remote
-      - fix/p14r3-recovery
   workflow_dispatch:
 
 permissions:
