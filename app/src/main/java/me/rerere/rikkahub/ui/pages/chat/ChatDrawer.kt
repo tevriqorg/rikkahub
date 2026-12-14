@@ -281,12 +281,27 @@ fun ChatDrawerContent(
                 )
             }
 
-            if (p14Workspace) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (p14Workspace) Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 listOf("all" to "全部对话", "entry" to "记录", "free" to "自由").forEach { (id, label) ->
-                    TextButton(onClick = {
-                        drawerVm.setP14Scope(id)
-                        scope.launch { conversationListState.scrollToItem(0) }
-                    }) { Text((if (p14Scope == id) "✓ " else "") + label) }
+                    val active = p14Scope == id
+                    Surface(
+                        shape = CircleShape,
+                        color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        onClick = {
+                            drawerVm.setP14Scope(id)
+                            scope.launch { conversationListState.scrollToItem(0) }
+                        },
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
                 }
             }
             val remoteRows = remoteDirectory?.conversations.orEmpty()
@@ -300,24 +315,62 @@ fun ChatDrawerContent(
                 leadingRows = {
                     if (remoteError) {
                         item("p14-remote-retry") {
-                            TextButton(onClick = { remoteRetry++ }) { Text("P14 历史暂不可用，重试") }
+                            TextButton(
+                                onClick = { remoteRetry++ },
+                                modifier = Modifier.padding(horizontal = 8.dp),
+                            ) { Text("P14 历史暂不可用，重试") }
                         }
                     } else if (remoteRows.isNotEmpty()) {
                         item("p14-remote-header") {
-                            Text("P14 同步历史", modifier = Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                text = "P14 同步历史",
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                         items(leadingRemote, key = { "p14-remote:${it.id}" }) { summary ->
-                            TextButton(onClick = { remoteSelection = summary }, modifier = Modifier.fillMaxWidth()) {
-                                Text(summary.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                onClick = { remoteSelection = summary },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = summary.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = if (summary.entryId == null) "自由对话" else "关联记录",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(start = 8.dp),
+                                    )
+                                }
                             }
                         }
                         if (remoteToggle) item("p14-remote-toggle") {
-                            Column {
+                            Column(modifier = Modifier.padding(horizontal = 8.dp)) {
                                 if (remoteRows.size > 4) TextButton(onClick = { remoteExpanded = !remoteExpanded }) {
                                     Text(if (remoteExpanded) "收起同步历史" else "展开同步历史")
                                 }
                                 if (remoteDirectory?.possiblyTruncated == true) {
-                                    Text("服务器可能还有更早记录", modifier = Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelSmall)
+                                    Text(
+                                        text = "服务器可能还有更早记录",
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
                             }
                         }

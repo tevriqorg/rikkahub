@@ -42,13 +42,13 @@ class P14R4EntryInstrumentedTest {
             waitText("合成记录")
             compose.onNodeWithText("合成记录").performClick()
             compose.onNodeWithText("开始和 AI 聊").assertIsDisplayed()
-            compose.onNodeWithText("标题").performTextReplacement("本机标题")
+            compose.onNodeWithTag("p14-r4-detail-title").performTextReplacement("本机标题")
             compose.waitUntil(30_000) { server.requests.any { it["title"]?.jsonPrimitive?.content == "本机标题" } }
             assertEquals("2026-12-12T04:00:00.123456Z", server.requests.first()["expected_updated_at"]!!.jsonPrimitive.content)
-            waitText("返回收集箱")
+            waitTag("p14-r4-detail-back")
             // A concurrent server update rejects the next save; the client must retain its local edit.
             server.conflict = true
-            compose.onNodeWithText("正文").performTextReplacement("冲突草稿")
+            compose.onNodeWithTag("p14-r4-detail-body").performTextReplacement("冲突草稿")
             waitText("其他设备已修改此记录。本机草稿已保留，未覆盖云端。")
             scenario.recreate()
             waitText("本机标题")
@@ -114,7 +114,7 @@ class P14R4EntryInstrumentedTest {
             waitText("合成记录")
             compose.onNodeWithTag("p14-tab-inbox").assertIsSelected()
             stage = "open and dismiss native drawer"
-            compose.onNodeWithText("≡ 会话").performClick()
+            compose.onNodeWithContentDescription("打开会话抽屉").performClick()
             waitText(context.getString(me.rerere.rikkahub.R.string.chat_page_history))
             compose.onNodeWithText("通知").assertDoesNotExist()
             pressSystemBack()
@@ -126,6 +126,7 @@ class P14R4EntryInstrumentedTest {
             compose.onNodeWithTag("p14-tab-inbox").performClick()
             waitText("合成记录")
             stage = "open native Settings and find P14 group"
+            compose.onNodeWithContentDescription("收集箱菜单").performClick()
             compose.onNodeWithText("设置").performClick()
             waitTag("settings-page-list")
             compose.onNodeWithTag("settings-page-list").performScrollToNode(hasText("收集箱（P14）"))
@@ -157,7 +158,7 @@ class P14R4EntryInstrumentedTest {
             compose.onNodeWithText("合成记录").performClick()
             // Presentation preference must never hide or clear the editable source.
             waitText("合成正文")
-            compose.onNodeWithText("正文").assertIsDisplayed()
+            compose.onNodeWithTag("p14-r4-detail-body").assertIsDisplayed()
         } catch (error: Throwable) {
             throw AssertionError("P14 native navigation failed at: $stage", error).also { primary = it }
         } finally {
@@ -189,7 +190,7 @@ class P14R4EntryInstrumentedTest {
             compose.waitUntil(30_000) { server.pinned }
             // The fixture records receipt before the client has finished its durable update.
             // Wait for the rendered pin and for the row to re-arm before the next real touch.
-            waitText("↑ 合成记录")
+            waitText("已置顶")
             waitTag(ready)
             // Left swipe opens actions, it never silently trashes the row.
             compose.onNodeWithTag(row).performTouchInput { swipeLeft(startX = width * 0.82f, endX = width * 0.18f) }
@@ -224,17 +225,17 @@ class P14R4EntryInstrumentedTest {
         try {
             waitText("合成记录")
             compose.onNodeWithText("合成记录").performClick()
-            waitText("添加截止日期")
-            compose.onNodeWithText("添加截止日期").performClick()
+            waitText("设置日期")
+            compose.onNodeWithTag("p14-r4-due-button").performClick()
             tapPlatformDateConfirmation()
             compose.waitUntil(30_000) { server.dueAt != null }
             val savedDate = server.dueAt
             scenario.recreate()
-            waitText("清除截止日期")
+            waitTag("p14-r4-due-clear")
             assertEquals(savedDate, server.dueAt)
-            compose.onNodeWithText("清除截止日期").performClick()
+            compose.onNodeWithTag("p14-r4-due-clear").performClick()
             compose.waitUntil(30_000) { server.dueAt == null }
-            waitText("添加截止日期")
+            waitText("设置日期")
             assertTrue(server.requests.any { it["clear_due_at"]?.jsonPrimitive?.boolean == true })
             assertTrue(server.conversationCreates.isEmpty())
         } finally { scenario.close(); credentials.clear(provider); server.close() }
@@ -261,12 +262,12 @@ class P14R4EntryInstrumentedTest {
                     compose.onAllNodes(add).fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1
                 }
                 compose.onNode(add).performTouchInput { longClick() }
-                waitText("Quick Add")
+                waitTag("p14-r4-quick-sheet")
                 val disabled = "录音入口已在 Profile 中关闭"
                 waitText(disabled)
                 compose.onNodeWithText(disabled).assertIsDisplayed()
-                compose.onNodeWithText("录音").assertIsNotEnabled()
-                compose.onNodeWithText("正在录制 AAC / m4a").assertDoesNotExist()
+                compose.onNodeWithTag("p14-r4-quick-voice").assertIsNotEnabled()
+                compose.onNodeWithText("正在录制 AAC / m4a", substring = true).assertDoesNotExist()
                 val observedSyncs = server.replayReads.get()
                 compose.waitUntil(30_000) { server.replayReads.get() > observedSyncs }
                 compose.onNodeWithText(disabled).assertIsDisplayed()
@@ -292,6 +293,7 @@ class P14R4EntryInstrumentedTest {
         val scenario = ActivityScenario.launch<P14EntryActivity>(P14WorkspaceNavigation.inboxIntent(context))
         try {
             waitText("合成记录")
+            compose.onNodeWithContentDescription("收集箱菜单").performClick()
             compose.onNodeWithText("设置").performClick()
             waitTag("settings-page-list")
             compose.onNodeWithTag("settings-page-list").performScrollToNode(hasText("已归档"))
@@ -299,6 +301,7 @@ class P14R4EntryInstrumentedTest {
             waitTag("p14-tab-inbox")
             waitText("已归档")
             compose.onNodeWithText("合成记录").assertDoesNotExist()
+            compose.onNodeWithContentDescription("收集箱菜单").performClick()
             compose.onNodeWithText("设置").performClick()
             waitTag("settings-page-list")
             compose.onNodeWithTag("settings-page-list").performScrollToNode(hasText("回收站"))
@@ -353,13 +356,14 @@ class P14R4EntryInstrumentedTest {
             compose.onNodeWithText("合成记录").performClick()
             listOf("照片", "扫描", "文件", "录音").forEach { compose.onNodeWithText(it).assertIsDisplayed() }
             compose.onNodeWithText("开始和 AI 聊").assertIsDisplayed()
-            compose.onNodeWithText("返回收集箱").performClick()
-            compose.onNodeWithText("添加记录").performClick()
-            waitText("Quick Add")
-            listOf("照片", "扫描", "文件", "录音").forEach { compose.onNodeWithText(it).assertIsDisplayed() }
-            compose.onNodeWithText("记录内容").performTextInput("离线附件草稿")
+            compose.onNodeWithContentDescription("返回收集箱").performClick()
+            compose.onNodeWithTag("p14-r4-add").performClick()
+            waitTag("p14-r4-quick-sheet")
+            listOf("p14-r4-quick-photo", "p14-r4-quick-scan", "p14-r4-quick-file", "p14-r4-quick-voice")
+                .forEach { compose.onNodeWithTag(it).assertIsDisplayed() }
+            compose.onNodeWithTag("p14-r4-quick-input").performTextInput("离线附件草稿")
             scenario.recreate()
-            waitText("Quick Add")
+            waitTag("p14-r4-quick-sheet")
             compose.onNodeWithText("离线附件草稿").assertIsDisplayed()
             assertTrue(server.conversationCreates.isEmpty())
         } finally { scenario.close(); credentials.clear(provider); server.close() }
@@ -375,7 +379,7 @@ class P14R4EntryInstrumentedTest {
         val scenario = ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java))
         try {
             waitText("合成记录")
-            compose.onNodeWithText("≡ 会话").performClick()
+            compose.onNodeWithContentDescription("打开会话抽屉").performClick()
             waitText("P14 同步历史")
             compose.onNodeWithText("自由").performClick()
             waitText("来自另一台设备的自由对话")
@@ -492,30 +496,35 @@ class P14R4EntryInstrumentedTest {
         try {
             waitText("合成记录")
             compose.onNodeWithText("合成记录").performClick()
-            compose.onNodeWithText("更多").performClick()
+            compose.onNodeWithTag("p14-r4-detail-more").performClick()
             compose.onNodeWithText("编辑标签").performClick()
-            compose.onNodeWithText("手动标签，每行一个").performTextReplacement("人工")
-            compose.onNodeWithText("应用").performClick()
+            waitTag("p14-r4-tag-sheet")
+            compose.onNodeWithTag("p14-r4-tag-input").performTextReplacement("人工")
+            compose.onNodeWithTag("p14-r4-tag-apply").performClick()
             compose.waitUntil(30_000) { server.tagWrites.any { it["tags"]?.jsonArray?.singleOrNull()?.jsonPrimitive?.content == "人工" } }
             assertEquals(
                 "2026-12-12T04:00:00.123456Z",
                 server.tagWrites.first()["expected_updated_at"]?.jsonPrimitive?.content,
             )
-            waitText("#合成 #人工")
+            waitText("AI #合成")
+            waitText("#人工")
             server.tagConflict = true
             compose.waitUntil(30_000) {
-                compose.onAllNodes(hasText("更多") and isEnabled()).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                compose.onAllNodes(hasTestTag("p14-r4-detail-more") and isEnabled()).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
             }
-            compose.onNodeWithText("更多").performClick()
+            compose.onNodeWithTag("p14-r4-detail-more").performClick()
             compose.waitUntil(30_000) {
                 compose.onAllNodes(hasText("编辑标签") and isEnabled())
                     .fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
             }
             compose.onNodeWithText("编辑标签").performSemanticsAction(SemanticsActions.OnClick) { it.invoke() }
-            compose.onNodeWithText("手动标签，每行一个").performTextReplacement("本机保留")
-            compose.onNodeWithText("应用").performClick()
+            waitTag("p14-r4-tag-sheet")
+            compose.onNodeWithText("✓ #人工").performClick()
+            compose.onNodeWithTag("p14-r4-tag-input").performTextReplacement("本机保留")
+            compose.onNodeWithTag("p14-r4-tag-apply").performClick()
             waitText("其他设备已修改此记录。本机草稿已保留，未覆盖云端。")
-            waitText("#合成 #本机保留")
+            waitText("AI #合成")
+            waitText("#本机保留")
             assertEquals(listOf("人工"), server.acceptedManualTags)
             assertTrue(server.legacyTagWrites.isEmpty())
             assertTrue(server.conversationCreates.isEmpty())
