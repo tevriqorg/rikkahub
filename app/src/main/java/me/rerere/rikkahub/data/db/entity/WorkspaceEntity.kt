@@ -35,6 +35,11 @@ data class WorkspaceEntity(
     val toolApprovals: String = "{}",
     @ColumnInfo("shell_compatibility_mode", defaultValue = "0")
     val shellCompatibilityMode: Boolean = false,
+    // Keep the 3.1.1 schema intact across in-place upgrades. This client only opens local workspaces.
+    @ColumnInfo("type", defaultValue = "LOCAL")
+    val type: String = "LOCAL",
+    @ColumnInfo("ssh_config")
+    val sshConfig: String? = null,
 ) {
     fun toolApprovalOverrides(): Map<String, Boolean> = runCatching {
         JsonInstant.decodeFromString<Map<String, Boolean>>(toolApprovals)

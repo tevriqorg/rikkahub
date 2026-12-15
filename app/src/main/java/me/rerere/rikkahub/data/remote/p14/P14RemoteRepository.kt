@@ -80,7 +80,9 @@ internal class P14RemoteRepository(
         items.filter { it.interactionId!=null && it.state!="RESOLVED" }.forEach { n ->
             runCatching { fetchInteraction(c,n.notificationId) }
         }
-        P14SystemNotifications.project(context, dao, items)
+        // R4@r1 freezes notification delivery. Keep durable legacy records and pending
+        // operations intact for compatibility, but never project old alerts into Android.
+        P14SystemNotifications.suppressLegacy(context)
     }
 
     suspend fun manifest(provider:ProviderSetting.OpenAI):P14EffectiveManifest = withContext(Dispatchers.IO) { manifest(access.connection(provider)) }

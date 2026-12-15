@@ -485,7 +485,7 @@ private fun ChatPageContent(
                         showFilesSheet = true
                     },
                 )
-                if (me.rerere.rikkahub.ui.activity.rememberP14R4Workspace()) {
+                run {
                     me.rerere.rikkahub.ui.activity.P14WorkspaceTabs(
                         aiSelected = true,
                         onInbox = { P14WorkspaceNavigation.openInbox(context) },

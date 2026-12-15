@@ -16,6 +16,14 @@ internal object P14SystemNotifications {
     private const val CHANNEL="p14_remote_notifications"
     private val json=Json { ignoreUnknownKeys=true }
 
+    /** R4 freezes legacy P14 alerts. Cancel only this channel, never normal chat or service notifications. */
+    fun suppressLegacy(context: Context) {
+        val nm = context.getSystemService(NotificationManager::class.java)
+        nm.activeNotifications.filter { it.notification.channelId == CHANNEL }.forEach {
+            nm.cancel(it.tag, it.id)
+        }
+    }
+
     fun ensureChannel(context:Context) {
         val nm=context.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL,"P14 Remote",NotificationManager.IMPORTANCE_DEFAULT).apply {

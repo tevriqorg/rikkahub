@@ -158,6 +158,8 @@ private fun P14EntryScreen(
     val context = LocalContext.current
     val r4Profile = rememberP14R4Workspace()
     var conversationId by rememberSaveable { mutableStateOf(initialConversationId) }
+    // Preserve explicit legacy-inbox selection while navigating to and from a record.
+    var showLegacyInbox by rememberSaveable { mutableStateOf(false) }
     // Keep Inbox's saveable search/filter/tab and LazyListState alive while a detail is shown.
     // Without a retained holder, returning from an Entry re-creates the list at its top.
     val inboxStateHolder = rememberSaveableStateHolder()
@@ -482,40 +484,55 @@ private fun P14EntryScreen(
             return
         }
         if (conversationId == null) {
+            var connectionChecked by remember { mutableStateOf(false) }
+            var connectionError by remember { mutableStateOf<String?>(null) }
+            var retryProbe by remember { mutableIntStateOf(0) }
             var r4Connection by remember { mutableStateOf<P14RuntimeConnection?>(null) }
+            var r4Supported by remember { mutableStateOf(false) }
             val r4Lifecycle = LocalLifecycleOwner.current.lifecycle
             LaunchedEffect(r4Lifecycle) {
                 r4Lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                    r4Connection = withContext(Dispatchers.IO) { P14RuntimeCredentialStore(context).activeConnection() }
+                    if (retryProbe == 0) retryProbe++
                     kotlinx.coroutines.awaitCancellation()
                 }
             }
-            var r4Supported by remember(r4Connection) { mutableStateOf(false) }
-            LaunchedEffect(r4Connection) {
-                r4Supported = withContext(Dispatchers.IO) {
-                    r4Connection?.let { connection ->
-                        val gate = P14R4CapabilityGate.open(context, connection)
-                        gate.resolve {
-                            P14R4EntryApi(OkHttpClient.Builder().callTimeout(3, java.util.concurrent.TimeUnit.SECONDS).build(), connection.baseUrl, connection.bearerToken).probe()
+            LaunchedEffect(retryProbe) {
+                // Wait for the first STARTED lifecycle signal; don't issue two bootstrap requests.
+                if (retryProbe == 0) return@LaunchedEffect
+                connectionChecked = false
+                connectionError = null
+                try {
+                    val access = P14RuntimeAccess(context, settingsStore, OkHttpClient())
+                    val connected = access.connectPersonalR4()
+                    r4Connection = connected
+                    r4Supported = true
+                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (failure: Exception) {
+                    connectionError = when (failure) {
+                        is P14RemoteHttpException -> when (failure.status) {
+                            403 -> "此设备未获自动连接授权，请确认已连接自己的 Tailscale"
+                            429 -> "连接请求过于频繁，请稍后重试"
+                            else -> "连接服务暂不可用（HTTP ${failure.status}）"
                         }
-                    } ?: false
-                }
+                        is java.io.IOException -> "暂时无法连接，请确认 Tailscale 已开启"
+                        else -> "服务器连接未完成，请重试"
+                    }
+                    r4Supported = false
+                } finally { connectionChecked = true }
             }
             val confirmedR4Connection = r4Connection
-            if (confirmedR4Connection != null && r4Supported) {
+            if (!showLegacyInbox && confirmedR4Connection != null && r4Supported) {
                 P14R4Inbox(
                     connection = confirmedR4Connection,
                     initialBucket = initialBucket,
                     onChat = { serverId ->
-                        scope.launch {
-                            try {
-                                val localId = product.adoptR4Conversation(serverId, settingsStore.awaitLoaded(), nativeConversations)
-                                context.startActivity(android.content.Intent(context, me.rerere.rikkahub.RouteActivity::class.java)
-                                    .putExtra("conversationId", localId.toString())
-                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP))
-                            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                            catch (_: Exception) { status = "暂时无法安全续聊，请检查连接和 P14 助手后重试" }
+                        val localId = kotlinx.coroutines.withTimeout(30_000) {
+                            // Use the exact verified R4 inbox connection, not a possibly stale global provider.
+                            product.adoptR4Conversation(serverId, settingsStore.awaitLoaded(), nativeConversations, confirmedR4Connection)
                         }
+                        context.startActivity(Intent(context, me.rerere.rikkahub.RouteActivity::class.java)
+                            .putExtra("conversationId", localId.toString())
+                            .putExtra(me.rerere.rikkahub.P14_EXTRA_NATIVE_ENTRY_CHAT, true))
                     },
                     onAi = { P14WorkspaceNavigation.openAi(context) },
                     onLocalRecords = { legacyWorkbench = true },
@@ -523,6 +540,33 @@ private fun P14EntryScreen(
                 )
                 return
             }
+            if (!showLegacyInbox) {
+                Scaffold(
+                    topBar = { },
+                    bottomBar = { P14WorkspaceTabs(aiSelected = false, onInbox = {}, onAi = { P14WorkspaceNavigation.openAi(context) }) },
+                ) { padding ->
+                    Column(
+                        Modifier.fillMaxSize().padding(padding).safeDrawingPadding().padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        Text("P14 Entry", style = MaterialTheme.typography.headlineSmall)
+                        Text("收集箱", style = MaterialTheme.typography.titleLarge)
+                        if (!connectionChecked) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text("正在检查 R4 服务器连接…")
+                        } else {
+                            Text(connectionError ?: "服务器连接未完成")
+                            Text("服务器地址固定，首次启动自动连接。无需手工配对。旧记录保留在本机。")
+                        }
+                        Text(P14_PERSONAL_SERVER, style = MaterialTheme.typography.bodySmall)
+                        Button(onClick = { retryProbe++ }, enabled = connectionChecked,
+                            modifier = Modifier.testTag("p14-personal-connect")) { Text("重新连接") }
+                        TextButton(onClick = { showLegacyInbox = true }) { Text("查看旧版本机记录（兼容入口）") }
+                    }
+                }
+                return
+            }
+            androidx.activity.compose.BackHandler { showLegacyInbox = false }
             inboxStateHolder.SaveableStateProvider("p14-inbox") {
                 P14TickTickInboxScreen(
                 rows = inboxRows,

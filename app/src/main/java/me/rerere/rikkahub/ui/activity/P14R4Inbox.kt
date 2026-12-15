@@ -73,6 +73,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.data.remote.p14.P14CaptureDraftStore
+import me.rerere.rikkahub.data.remote.p14.P14ChatOpenFailure
+import me.rerere.rikkahub.data.remote.p14.P14R4HttpFailure
 import me.rerere.rikkahub.data.remote.p14.P14ProfileStore
 import me.rerere.rikkahub.data.remote.p14.P14R4Attachment
 import me.rerere.rikkahub.data.remote.p14.P14R4BatchAction
@@ -96,7 +98,7 @@ import java.util.UUID
 @Composable
 internal fun P14R4Inbox(
     connection: P14RuntimeConnection,
-    onChat: (String) -> Unit,
+    onChat: suspend (String) -> Unit,
     onAi: () -> Unit,
     onLocalRecords: () -> Unit,
     onBack: () -> Unit,
@@ -149,6 +151,8 @@ internal fun P14R4Inbox(
     var importsPending by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var chatOpening by remember { mutableStateOf(false) }
+    var chatOpenError by remember { mutableStateOf<String?>(null) }
 
     var previewImage by remember { mutableStateOf<File?>(null) }
     var audioPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
@@ -564,7 +568,7 @@ internal fun P14R4Inbox(
             savingDraft = unsavedId != null,
             importsPending = importsPending,
             keyboardVisible = keyboardVisible,
-            statusMessage = status,
+            statusMessage = chatOpenError ?: if (chatOpening) "正在打开 AI 对话…" else status,
             playingAudioId = playingAudioId,
             audioProgress = audioProgress,
             openTagSheetInitially = openTagSheetOnDetail,
@@ -611,6 +615,8 @@ internal fun P14R4Inbox(
             onChatAi = {
                 if (busy || item.conflict || item.trashed) return@P14R4DetailScreen
                 busy = true
+                chatOpening = true
+                chatOpenError = null
                 scope.launch {
                     try {
                         if (unsavedId == item.server.id) {
@@ -630,11 +636,20 @@ internal fun P14R4Inbox(
                         val id = current.server.conversationId ?: api.bindConversation(current.server.id, UUID.randomUUID().toString())
                         P14RemoteWork.enqueue(context)
                         onChat(id)
+                    } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
+                        chatOpenError = "打开 AI 对话超时，请重试。记录和会话已保留。"
                     } catch (cancelled: CancellationException) {
                         throw cancelled
-                    } catch (_: Exception) {
-                        status = "暂时无法打开对话，草稿已保留"
+                    } catch (failure: Exception) {
+                        android.util.Log.w("P14ChatOpen", "open failed: " + failure.javaClass.simpleName)
+                        chatOpenError = when (failure) {
+                            is P14ChatOpenFailure -> failure.userMessage
+                            is P14R4HttpFailure -> "打开对话失败（HTTP ${failure.status}），请重试"
+                            is java.io.IOException -> "无法连接 AI 对话服务器，请重试"
+                            else -> "暂时无法打开对话，记录已保留，请重试"
+                        }
                     } finally {
+                        chatOpening = false
                         busy = false
                         rows = withContext(Dispatchers.IO) { store.entries() }
                     }

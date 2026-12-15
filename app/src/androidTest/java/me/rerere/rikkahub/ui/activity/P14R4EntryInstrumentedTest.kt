@@ -17,6 +17,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.serialization.json.*
 import kotlinx.coroutines.flow.first
 import me.rerere.rikkahub.data.remote.p14.P14RuntimeCredentialStore
+import me.rerere.rikkahub.data.remote.p14.P14EntryEntity
+import me.rerere.rikkahub.data.remote.p14.P14ProductConversationEntity
+import me.rerere.rikkahub.data.remote.p14.P14ProductDatabase
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -30,6 +33,104 @@ import kotlin.concurrent.thread
 @RunWith(AndroidJUnit4::class)
 class P14R4EntryInstrumentedTest {
     @get:Rule val compose = createEmptyComposeRule()
+    @Test fun actualStartAndContinueAiButtonsOpenSameNativeChat() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture(supportsResume = true, supportsEntryChat = true)
+        val settingsStore = org.koin.core.context.GlobalContext.get().get<me.rerere.rikkahub.data.datastore.SettingsStore>()
+        val credentials = P14RuntimeCredentialStore(context)
+        val providerId = kotlin.uuid.Uuid.random()
+        val model = me.rerere.ai.provider.Model(modelId = "p14-hermes", displayName = "Synthetic Hermes")
+        val original = kotlinx.coroutines.runBlocking { settingsStore.awaitLoaded() }
+        val assistant = original.assistants.first { it.id == original.assistantId }.copy(chatModelId = model.id)
+        try {
+            kotlinx.coroutines.runBlocking {
+                settingsStore.update { settings ->
+                    settings.copy(providers = listOf(me.rerere.ai.provider.ProviderSetting.OpenAI(
+                        id = providerId, models = listOf(model), baseUrl = server.url, apiKey = "synthetic-device")),
+                        assistants = settings.assistants.map { if (it.id == assistant.id) assistant else it })
+                }
+            }
+            credentials.save(providerId.toString(), server.url, "synthetic-device")
+            credentials.markActive(providerId.toString(), server.url)
+            verifyLegacyNotificationReplayIsSilent(context, settingsStore)
+            ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java)).use {
+                waitText("合成记录")
+                compose.onNodeWithText("合成记录").performClick()
+                compose.onNodeWithText("开始和 AI 聊").performClick()
+                val bubble = hasTestTag("native-chat-message") and hasAnyDescendant(hasText("合成会话回复"))
+                compose.waitUntil(30_000) {
+                    compose.onAllNodes(bubble, useUnmergedTree = true).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                }
+                compose.onNode(bubble, useUnmergedTree = true).assertIsDisplayed()
+                assertEquals(1, server.conversationCreates.size)
+                assertTrue(server.resumeReads.get() >= 1)
+                pressSystemBack()
+                waitText("继续和 AI 聊")
+                compose.onNodeWithText("继续和 AI 聊").performClick()
+                compose.waitUntil(30_000) {
+                    compose.onAllNodes(bubble, useUnmergedTree = true).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                }
+                compose.onNode(bubble, useUnmergedTree = true).assertIsDisplayed()
+                assertEquals(1, server.conversationCreates.size)
+                assertTrue(server.resumeReads.get() >= 2)
+            }
+        } finally {
+            kotlinx.coroutines.runBlocking { settingsStore.update { original } }
+            credentials.clear(providerId.toString())
+            server.close()
+        }
+    }
+    private fun verifyLegacyNotificationReplayIsSilent(
+        context: android.content.Context,
+        settings: me.rerere.rikkahub.data.datastore.SettingsStore,
+    ) {
+        val nm = context.getSystemService(android.app.NotificationManager::class.java)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val legacyChannel = "p14_remote_notifications"
+        val otherChannel = "synthetic-r4-unrelated"
+        nm.createNotificationChannel(android.app.NotificationChannel(legacyChannel, "Legacy", android.app.NotificationManager.IMPORTANCE_DEFAULT))
+        nm.createNotificationChannel(android.app.NotificationChannel(otherChannel, "Unrelated", android.app.NotificationManager.IMPORTANCE_LOW))
+        val notificationId = "r4-legacy-replay".hashCode()
+        val otherId = 12345678
+        val chatId = 12345679
+        val chatChannel = me.rerere.rikkahub.CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID
+        fun post(channel: String, id: Int) {
+            nm.notify(id, androidx.core.app.NotificationCompat.Builder(context, channel)
+                .setSmallIcon(me.rerere.rikkahub.R.mipmap.ic_launcher_foreground)
+                .setContentTitle("Synthetic").build())
+        }
+        try {
+            post(legacyChannel, notificationId)
+            post(otherChannel, otherId)
+            post(chatChannel, chatId)
+            compose.waitUntil(10_000) {
+                nm.activeNotifications.map { it.id }.containsAll(listOf(notificationId, otherId, chatId))
+            }
+            val repo = me.rerere.rikkahub.data.remote.p14.P14RemoteRepository(context, settings, okhttp3.OkHttpClient())
+            kotlinx.coroutines.runBlocking {
+                repeat(2) {
+                    assertTrue(repo.refreshActive())
+                    assertNotNull(repo.notification("r4-legacy-replay"))
+                }
+            }
+            val deadline = SystemClock.elapsedRealtime() + 3000
+            while (SystemClock.elapsedRealtime() < deadline &&
+                (nm.activeNotifications.any { it.notification.channelId == legacyChannel } ||
+                    nm.activeNotifications.none { it.id == otherId })) Thread.sleep(50)
+            assertFalse("Legacy P14 alerts must not reappear after repeated refresh",
+                nm.activeNotifications.any { it.notification.channelId == legacyChannel })
+            assertTrue("Chat completion must remain", nm.activeNotifications.any { it.id == chatId && it.notification.channelId == chatChannel })
+            assertTrue("Unrelated app notifications must remain", nm.activeNotifications.any { it.id == otherId })
+        } finally {
+            nm.cancel(notificationId)
+            nm.cancel(otherId)
+            nm.cancel(chatId)
+        }
+    }
+
     @Test fun actualInboxOpensUnboundEntryAndPreservesConflictDraftAcrossRecreation() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val server = Fixture()
@@ -59,8 +160,39 @@ class P14R4EntryInstrumentedTest {
             assertTrue(server.requests.all { it["client_operation_id"]!!.jsonPrimitive.content.isNotBlank() })
         } finally { scenario.close(); credentials.clear(provider); server.close() }
     }
+    @Test fun quickAddSurvivesReopenWithoutCreatingChat() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture()
+        val credentials = P14RuntimeCredentialStore(context)
+        val provider = "r4-quick-synthetic"
+        credentials.save(provider, server.url, "synthetic-device")
+        credentials.markActive(provider, server.url)
+        try {
+            repeat(3) { cycle ->
+                ActivityScenario.launch<P14EntryActivity>(P14WorkspaceNavigation.inboxIntent(context)).use {
+                    waitText("合成记录")
+                    if (cycle == 0) {
+                        compose.onNodeWithTag("p14-r4-add").performClick()
+                        waitTag("p14-r4-quick-input")
+                        compose.onNodeWithTag("p14-r4-quick-input").performTextInput("新增合成记录")
+                        compose.onNodeWithTag("p14-r4-quick-submit").performClick()
+                        compose.waitUntil(30_000) { server.createdId != null }
+                    }
+                    waitTag("p14-r4-row-${server.createdId}")
+                    assertEquals(provider, credentials.activeConnection()?.providerId)
+                }
+            }
+            assertTrue(server.conversationCreates.isEmpty())
+        } finally { credentials.clear(provider); server.close() }
+    }
+
     @Test fun pairedOldServiceAndAuthOrTemporaryFailuresKeepExistingInbox() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val dao = P14ProductDatabase.get(context).dao()
+        kotlinx.coroutines.runBlocking {
+            dao.upsertEntry(P14EntryEntity("legacy", "兼容记录", 123L))
+            dao.upsertConversation(P14ProductConversationEntity("old-chat", "legacy", "legacy-session", null, 123L))
+        }
         for (code in listOf(405, 401, 403, 503)) {
             val server = Fixture(r4Failure = code)
             val credentials = P14RuntimeCredentialStore(context)
@@ -69,11 +201,15 @@ class P14R4EntryInstrumentedTest {
             credentials.markActive(provider, server.url)
             val scenario = ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java))
             try {
-                compose.waitUntil(15_000) {
-                    compose.onAllNodesWithTag("p14-inbox-add").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
-                }
+                waitText("查看旧版本机记录（兼容入口）")
+                compose.onNodeWithTag("p14-inbox-add").assertDoesNotExist()
+                compose.onNodeWithText("查看旧版本机记录（兼容入口）").performClick()
+                waitTag("p14-inbox-item-legacy")
+                compose.onNodeWithTag("p14-inbox-item-legacy").performClick()
+                waitTag("p14-entry-back")
+                compose.onNodeWithTag("p14-entry-back").performClick()
+                waitTag("p14-inbox-item-legacy")
                 compose.onNodeWithTag("p14-inbox-add").assertIsDisplayed()
-                compose.onNodeWithText("本机记录与草稿").assertDoesNotExist()
             } finally { scenario.close(); credentials.clear(provider); server.close() }
         }
     }
@@ -596,6 +732,7 @@ class P14R4EntryInstrumentedTest {
         private val withRemoteHistory: Boolean = false,
         private val withGuardedTags: Boolean = false,
         private val supportsResume: Boolean = false,
+        private val supportsEntryChat: Boolean = false,
     ) : AutoCloseable {
         private val socket = ServerSocket(0, 20, java.net.InetAddress.getByName("127.0.0.1"))
         val url = "http://127.0.0.1:${socket.localPort}/v1"
@@ -605,6 +742,10 @@ class P14R4EntryInstrumentedTest {
         val remoteHistoryWrites = CopyOnWriteArrayList<String>()
         val historyMediaReads = CopyOnWriteArrayList<String>()
         val replayReads = java.util.concurrent.atomic.AtomicInteger(0)
+        val resumeReads = java.util.concurrent.atomic.AtomicInteger(0)
+        @Volatile private var entryBound = false
+        @Volatile var createdId: String? = null
+        private var createdEntry: JsonObject? = null
         val tagWrites = CopyOnWriteArrayList<JsonObject>()
         val legacyTagWrites = CopyOnWriteArrayList<String>()
         @Volatile var resumeOffline = false
@@ -620,10 +761,12 @@ class P14R4EntryInstrumentedTest {
         @Volatile var dueAt: String? = null
         @Volatile private var version = "2026-12-12T04:00:00.123456Z"
         @Volatile private var open = true
-        init { thread(isDaemon = true) { while (open) try { val client = socket.accept(); thread(isDaemon = true) { client.use(::handle) } } catch (_: Exception) { } } }
+        init { thread(isDaemon = true) { while (open) try { val client = socket.accept(); thread(isDaemon = true) {
+            try { client.use(::handle) } catch (_: java.io.IOException) { /* Activity teardown can close an in-flight socket. */ }
+        } } catch (_: Exception) { } } }
         private fun entry() = buildJsonObject {
             put("entry_id", "synthetic-unbound"); put("title", title); put("body_text", body)
-            put("updated_at", version); put("conversation_id", JsonNull)
+            put("updated_at", version); put("conversation_id", if (entryBound) JsonPrimitive("entry-chat") else JsonNull)
             put("due_at", dueAt?.let(::JsonPrimitive) ?: JsonNull)
             put("completed", completed); put("pinned", pinned); put("archived", archived); put("trashed", trashed)
             put("tags", if (withGuardedTags) JsonArray(
@@ -634,9 +777,25 @@ class P14R4EntryInstrumentedTest {
         }.toString()
         @Synchronized private fun response(method: String, path: String, payload: String, authorization: String?): Pair<Int, String> {
             val route = path.substringBefore('?')
+            if (method == "POST" && route == "/v1/corpus/entries") {
+                val request = Json.parseToJsonElement(payload).jsonObject
+                if (request["client_operation_id"]?.jsonPrimitive?.content.isNullOrBlank() ||
+                    request["body_text"]?.jsonPrimitive?.content != "新增合成记录") return 400 to "{}"
+                val id = request.getValue("entry_id").jsonPrimitive.content
+                createdEntry = JsonObject(Json.parseToJsonElement(entry()).jsonObject + request)
+                createdId = id
+                return 200 to createdEntry.toString()
+            }
+            if (method == "GET" && route == "/v1/notifications")
+                return 200 to """[{"notification_id":"r4-legacy-replay","producer_id":"fixture","producer_event_id":"fixture-event","title":"Old alert","body":"Old body","severity":"INFO","state":"UNREAD","revision":1,"created_at":"2026-12-12T00:00:00Z","updated_at":"2026-12-12T00:00:00Z"}]"""
             if (method == "GET" && route == "/v1/remote-runtime/session" && resumeOffline) return 503 to "{}"
-            if (method == "GET" && route == "/v1/remote-runtime/session" && supportsResume)
+            if (method == "GET" && route == "/v1/remote-runtime/session" && supportsResume) {
+                resumeReads.incrementAndGet()
+                if (supportsEntryChat && entryBound) return 200 to """{"conversation_id":"entry-chat","entry_id":"synthetic-unbound"}"""
                 return 200 to """{"conversation_id":"free-remote","entry_id":null}"""
+            }
+            if (method == "GET" && route == "/v1/conversations/entry-chat/messages" && supportsEntryChat)
+                return 200 to """{"conversation_id":"entry-chat","entry_id":"synthetic-unbound","title":"合成记录","items":[{"message_id":"entry-chat-response","conversation_id":"entry-chat","role":"assistant","body_text":"合成会话回复","tombstone":false,"attachments":[]}],"has_more":false,"next_offset":1}"""
             if (route == "/v1/entries/synthetic-unbound/tags") {
                 if (method == "PUT") legacyTagWrites.add(route)
                 if (method != "PATCH" || !withGuardedTags) return 405 to "{}"
@@ -671,10 +830,14 @@ class P14R4EntryInstrumentedTest {
             if (method == "POST" && path == "/v1/conversations") {
                 val create = Json.parseToJsonElement(payload).jsonObject
                 conversationCreates.add(create)
+                if (supportsEntryChat && create["entry_id"]?.jsonPrimitive?.contentOrNull == "synthetic-unbound") {
+                    entryBound = true
+                    return 200 to """{"conversation_id":"entry-chat","entry_id":"synthetic-unbound"}"""
+                }
                 return 200 to buildJsonObject { put("conversation_id", create["conversation_id"]!!); put("entry_id", JsonNull) }.toString()
             }
             if (method == "GET" && path.substringBefore('?') == "/v1/entries" && r4Failure != null) return r4Failure to "{}"
-            if (method == "GET" && path.substringBefore('?') == "/v1/entries") return 200 to """{"items":[${entry()}],"has_more":false,"offset":0,"total":1,"limit":${if (path.contains("limit=1&") || path.endsWith("limit=1")) 1 else 100}}"""
+            if (method == "GET" && path.substringBefore('?') == "/v1/entries") return 200 to """{"items":[${entry()}${createdEntry?.let { ",$it" }.orEmpty()}],"has_more":false,"offset":0,"total":${if (createdEntry == null) 1 else 2},"limit":${if (path.contains("limit=1&") || path.endsWith("limit=1")) 1 else 100}}"""
             if (method == "GET" && path.substringBefore('?') == "/v1/sync/events") {
                 replayReads.incrementAndGet()
                 return 200 to """{"events":[],"next_after":0,"watermark":0,"has_more":false}"""

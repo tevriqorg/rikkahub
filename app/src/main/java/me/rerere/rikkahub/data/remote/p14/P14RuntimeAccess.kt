@@ -3,6 +3,9 @@ package me.rerere.rikkahub.data.remote.p14
 import android.content.Context
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -11,6 +14,7 @@ import kotlinx.serialization.json.Json
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -21,6 +25,8 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.uuid.Uuid
 
+private val personalConnectMutex = Mutex()
+internal const val P14_PERSONAL_SERVER = "https://tovps.tail813e11.ts.net:28443"
 internal const val P14_DEVICE_CREDENTIAL_MARKER_PREFIX = "p14-device://"
 internal fun p14DeviceCredentialMarker(providerId: String) = P14_DEVICE_CREDENTIAL_MARKER_PREFIX + providerId
 internal fun p14DeviceCredentialProviderId(value: String): String? =
@@ -87,6 +93,7 @@ internal class P14RuntimeCredentialStore(context: Context) {
     companion object { private const val KEY_ALIAS="rikkahub-p14-device-token-v1"; private const val TRANSFORMATION="AES/GCM/NoPadding" }
 }
 
+@Serializable private data class PersonalConnectIssued(@SerialName("pairing_code") val code: String)
 @Serializable private data class DeviceSession(val scope:String, @SerialName("device_id") val deviceId:String?=null)
 @Serializable private data class DeviceIssued(@SerialName("device_id") val deviceId:String, @SerialName("device_token") val deviceToken:String, val active:Boolean)
 @Serializable private data class IssueCommand(@SerialName("expected_revision") val expectedRevision:Int?=null)
@@ -150,6 +157,110 @@ internal class P14RuntimeAccess(
             })
         }
         return provider.copy(apiKey=token)
+    }
+
+    /** The fixed private tailnet endpoint issues a short-lived bootstrap credential only to the authorized device. */
+    suspend fun connectPersonalR4(): P14RuntimeConnection = personalConnectMutex.withLock {
+        // Finish credential persistence even if the launching Activity is recreated.
+        // Only one bootstrap or reconnect can run in the process at a time.
+        withContext(Dispatchers.IO + NonCancellable) { connectPersonalR4Locked() }
+    }
+
+    private suspend fun connectPersonalR4Locked(): P14RuntimeConnection {
+        // Only the isolated instrumentation build can consume a pre-paired loopback fixture.
+        // The distributed APK has this compile-time flag disabled.
+        val stored = store.activeConnection()
+        val fixture = me.rerere.rikkahub.BuildConfig.P14_SYNTHETIC_UI_TEST &&
+            stored?.baseUrl?.startsWith("http://127.0.0.1:") == true
+        val base = if (fixture) requireNotNull(stored).baseUrl else "$P14_PERSONAL_SERVER/v1"
+        val safeHttp = http.newBuilder().followRedirects(false).followSslRedirects(false)
+            .callTimeout(15, java.util.concurrent.TimeUnit.SECONDS).build()
+        val active = stored?.takeIf { it.baseUrl.trimEnd('/') == base }
+            ?: settingsStore.awaitLoaded().providers.filterIsInstance<ProviderSetting.OpenAI>()
+                .filter { it.baseUrl.trimEnd('/') == base && it.models.any { m -> m.modelId == "p14-hermes" } }
+                .firstNotNullOfOrNull { provider ->
+                    store.load(provider.id.toString(), base)?.let { P14RuntimeConnection(base, it, provider.id.toString()) }
+                }
+        if (active != null) {
+            val gate = P14R4CapabilityGate.open(appContext, active)
+            val api = P14R4EntryApi(safeHttp, base, active.bearerToken)
+            try {
+                api.probe()
+                check(gate.resolve { }) { "R4 capability persistence failed" }
+                store.markActive(active.providerId, base)
+                return active
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (failure: P14R4HttpFailure) {
+                if (fixture || failure.status !in setOf(401,403)) {
+                    if (gate.confirmed() && failure.status >= 500) return active
+                    throw failure
+                }
+            } catch (failure: java.io.IOException) {
+                if (gate.confirmed()) return active
+                throw failure
+            }
+        }
+        val request = Request.Builder().url("$base/personal-connect")
+            .header("X-P14-Personal-Connect", "1")
+            .post("{}".toRequestBody(JSON)).build()
+        val code = safeHttp.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw P14RemoteHttpException(response.code, "personal connection rejected")
+            val result = json.decodeFromString<PersonalConnectIssued>(response.body?.string().orEmpty())
+            require(result.code.startsWith("p14p1_"))
+            result.code
+        }
+        return pairR4(P14_PERSONAL_SERVER, code)
+    }
+
+    /** Direct R4 onboarding. Setup code is never persisted in provider settings. */
+    suspend fun pairR4(server: String, setupCode: String): P14RuntimeConnection = withContext(Dispatchers.IO) {
+        val url = server.trim().toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("请输入有效 HTTPS 地址")
+        require(url.isHttps && url.username.isEmpty() && url.password.isEmpty() &&
+            url.query == null && url.fragment == null && url.encodedPath.trimEnd('/') in setOf("", "/v1")) {
+            "请输入服务器根地址或 /v1 地址"
+        }
+        require(setupCode.trim().startsWith("p14p1_")) { "请输入新的单次配对码" }
+        val base = url.newBuilder().encodedPath("/v1").build().toString().trimEnd('/')
+        val settings = settingsStore.awaitLoaded()
+        val existing = settings.providers.filterIsInstance<ProviderSetting.OpenAI>()
+            .firstOrNull { it.baseUrl.trimEnd('/') == base && it.models.any { m -> m.modelId == "p14-hermes" } }
+        val model = existing?.models?.firstOrNull { it.modelId == "p14-hermes" }
+            ?: me.rerere.ai.provider.Model(modelId = "p14-hermes", displayName = "Hermes")
+        val provider = existing ?: ProviderSetting.OpenAI(name = "P14 Entry R4", baseUrl = base, models = listOf(model))
+        val pid = provider.id.toString()
+        val safeHttp = http.newBuilder().followRedirects(false).followSslRedirects(false)
+            .callTimeout(15, java.util.concurrent.TimeUnit.SECONDS).build()
+        val safeAccess = P14RuntimeAccess(appContext, settingsStore, safeHttp)
+        val setup = P14RuntimeConnection(base, setupCode.trim(), pid)
+        val session: DeviceSession = decode(safeAccess.get(setup, "device-session"))
+        require(session.scope == "OWNER_SETUP") { "配对码无效" }
+        val deviceId = store.deviceId()
+        val issued: DeviceIssued = decode(safeAccess.post(setup, "devices/$deviceId/credential", json.encodeToString(IssueCommand())))
+        require(issued.active && issued.deviceId == deviceId && issued.deviceToken.isNotBlank())
+        val connection = P14RuntimeConnection(base, issued.deviceToken, pid)
+        val verified: DeviceSession = decode(safeAccess.get(connection, "device-session"))
+        require(verified.scope == "DEVICE" && verified.deviceId == deviceId)
+        // Persist only the issued device token in the existing Keystore, not the pairing code.
+        store.save(pid, base, issued.deviceToken)
+        store.markActive(pid, base)
+        val marker = p14DeviceCredentialMarker(pid)
+        val ready = provider.copy(apiKey = marker, enabled = true)
+        val assistant = settings.assistants.firstOrNull { it.chatModelId == model.id }
+            ?: me.rerere.rikkahub.data.model.Assistant(name = "P14 Hermes", chatModelId = model.id,
+                runtimeMode = me.rerere.rikkahub.data.model.AssistantRuntimeMode.REMOTE)
+        settingsStore.update { current ->
+            current.copy(providers = current.providers.filterNot { it.id == ready.id } + ready,
+                assistants = current.assistants.filterNot { it.id == assistant.id } + assistant,
+                assistantId = assistant.id)
+        }
+        store.markActive(pid, base)
+        check(P14R4CapabilityGate.open(appContext, connection).resolve {
+            P14R4EntryApi(safeHttp, base, issued.deviceToken).probe()
+        }) { "设备已配对，但尚未确认 R4 数据接口，请重新检测" }
+        P14RemoteWork.enqueue(appContext)
+        P14ProductSyncRuntime.start(appContext, http)
+        connection
     }
 
     suspend fun connection(provider:ProviderSetting.OpenAI)=prepare(provider).let { P14RuntimeConnection(it.baseUrl.trimEnd('/'),it.apiKey,it.id.toString()) }
