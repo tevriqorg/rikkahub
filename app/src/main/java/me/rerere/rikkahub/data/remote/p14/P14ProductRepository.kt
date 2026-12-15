@@ -99,6 +99,8 @@ internal fun p14VisibleEntryMessages(messages:List<P14ProductMessageEntity>):Lis
     }
 }
 
+internal class P14ChatOpenFailure(val userMessage: String) : IllegalStateException(userMessage)
+
 internal class P14ProductRepository(
     context: Context,
     private val http: OkHttpClient,
@@ -372,26 +374,38 @@ internal class P14ProductRepository(
         serverId: String,
         settings: me.rerere.rikkahub.data.datastore.Settings,
         native: me.rerere.rikkahub.data.repository.ConversationRepository,
-    ): Uuid = adoptionMutex.withLock { adoptR4ConversationUnlocked(serverId, settings, native) }
+        expectedConnection: P14RuntimeConnection? = null,
+    ): Uuid = adoptionMutex.withLock { adoptR4ConversationUnlocked(serverId, settings, native, expectedConnection) }
 
     /** Validate an authoritative ID before creating any local native projection. No remote writes. */
     private suspend fun adoptR4ConversationUnlocked(
         serverId: String,
         settings: me.rerere.rikkahub.data.datastore.Settings,
         native: me.rerere.rikkahub.data.repository.ConversationRepository,
+        expectedConnection: P14RuntimeConnection?,
     ): Uuid = withContext(Dispatchers.IO) {
-        val connection = requireNotNull(credentialStore.activeConnection())
-        check(P14R4CapabilityGate.open(appContext, connection).confirmed())
-        val entryId = P14NativeResumeApi(http, connection).verify(serverId)
-        val assistant = settings.assistants.firstOrNull { it.id == settings.assistantId }
-            ?: error("Choose a P14 assistant")
-        val provider = settings.providers.firstOrNull { provider ->
-            provider.id.toString() == connection.providerId
-        } ?: error("The paired P14 provider is unavailable")
-        val model = provider.models.firstOrNull {
-            it.id == (assistant.chatModelId ?: settings.chatModelId) && it.modelId == "p14-hermes"
-        } ?: error("Choose a P14 Remote assistant for this paired endpoint")
+        val connection = expectedConnection ?: credentialStore.activeConnection()
+            ?: throw P14ChatOpenFailure("设备连接尚未就绪，请重新连接服务器")
+        if (credentialStore.load(connection.providerId, connection.baseUrl) != connection.bearerToken)
+            throw P14ChatOpenFailure("设备凭据已更新，请返回收集箱后重试")
+        // Direct private endpoint transport matches the working R4 inbox instead of inheriting the generic model proxy.
+        val chatHttp = if (expectedConnection != null) OkHttpClient.Builder()
+            .callTimeout(15, java.util.concurrent.TimeUnit.SECONDS).build() else http
+        val gate = P14R4CapabilityGate.open(appContext, connection)
+        if (!gate.confirmed() && !gate.resolve { P14R4EntryApi(chatHttp, connection.baseUrl, connection.bearerToken).probe() })
+            throw P14ChatOpenFailure("R4 服务器能力尚未确认，请重新连接")
+        val entryId = P14NativeResumeApi(chatHttp, connection).verify(serverId)
         val prior = dao.conversation(serverId)
+        val provider = settings.providers.firstOrNull { it.id.toString() == connection.providerId }
+            ?: throw P14ChatOpenFailure("P14 AI 配置未就绪，请重新连接服务器")
+        val models = provider.models.filter { it.modelId == "p14-hermes" }
+        val candidates = settings.assistants.filter { assistant ->
+            models.any { it.id == (assistant.chatModelId ?: settings.chatModelId) }
+        }
+        val matchedAssistant = if (prior?.assistantId != null) candidates.firstOrNull { it.id.toString() == prior.assistantId }
+            else candidates.firstOrNull { it.id == settings.assistantId } ?: candidates.firstOrNull()
+        val assistant = matchedAssistant ?: throw P14ChatOpenFailure("当前设备缺少此会话对应的 P14 AI 助手，请重新连接")
+        val model = models.first { it.id == (assistant.chatModelId ?: settings.chatModelId) }
         val localId = prior?.localConversationId?.let(Uuid::parse) ?: Uuid.parse(UUID.nameUUIDFromBytes(
             "p14-native:${connection.providerId}:${connection.baseUrl}:$serverId".toByteArray()).toString())
         val resumeScope = "${connection.providerId}\u0000${connection.baseUrl.trimEnd('/')}"
@@ -401,7 +415,7 @@ internal class P14ProductRepository(
         val existingNative = native.getConversationById(localId)
         check(prior?.assistantId == null || prior.assistantId == assistant.id.toString()) { "Use the original P14 assistant" }
         check(existingNative == null || existingNative.assistantId == assistant.id) { "Use the original P14 assistant" }
-        val api = P14R4EntryApi(http, connection.baseUrl, connection.bearerToken)
+        val api = P14R4EntryApi(chatHttp, connection.baseUrl, connection.bearerToken)
         val messages = mutableListOf<P14R4HistoryMessage>()
         var offset = 0
         do {
@@ -432,7 +446,8 @@ internal class P14ProductRepository(
         val rowsByNativeId = nativeRows.toMap()
         // Validate all projected media before changing either local store.
         val historyParts = nativeRows.associate { (id, row) -> id to p14HistoryText(row) }
-        check(credentialStore.activeConnection() == connection) { "Resume endpoint changed during adoption" }
+        check(credentialStore.load(connection.providerId, connection.baseUrl) == connection.bearerToken) { "Resume credential changed during adoption" }
+        credentialStore.markActive(connection.providerId, connection.baseUrl)
         check(scopes.edit().putString(localId.toString(), resumeScope).commit()) { "Resume binding was not persisted" }
         val now = System.currentTimeMillis()
         database.withTransaction {

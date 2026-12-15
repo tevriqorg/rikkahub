@@ -525,15 +525,13 @@ private fun P14EntryScreen(
                     connection = confirmedR4Connection,
                     initialBucket = initialBucket,
                     onChat = { serverId ->
-                        scope.launch {
-                            try {
-                                val localId = product.adoptR4Conversation(serverId, settingsStore.awaitLoaded(), nativeConversations)
-                                context.startActivity(android.content.Intent(context, me.rerere.rikkahub.RouteActivity::class.java)
-                                    .putExtra("conversationId", localId.toString())
-                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP))
-                            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                            catch (_: Exception) { status = "暂时无法安全续聊，请检查连接和 P14 助手后重试" }
+                        val localId = kotlinx.coroutines.withTimeout(30_000) {
+                            // Use the exact verified R4 inbox connection, not a possibly stale global provider.
+                            product.adoptR4Conversation(serverId, settingsStore.awaitLoaded(), nativeConversations, confirmedR4Connection)
                         }
+                        context.startActivity(Intent(context, me.rerere.rikkahub.RouteActivity::class.java)
+                            .putExtra("conversationId", localId.toString())
+                            .putExtra(me.rerere.rikkahub.P14_EXTRA_NATIVE_ENTRY_CHAT, true))
                     },
                     onAi = { P14WorkspaceNavigation.openAi(context) },
                     onLocalRecords = { legacyWorkbench = true },
