@@ -54,7 +54,7 @@ class Handler(BaseHTTPRequestHandler):
         if content_type == 'text/event-stream':
             for frame in data.split(b'\n\n'):
                 if frame:
-                    self.wfile.write(frame + b'\n\n'); self.wfile.flush(); time.sleep(0.03)
+                    self.wfile.write(frame + b'\n\n'); self.wfile.flush(); time.sleep(1.0)
         else:
             self.wfile.write(data)
             self.wfile.flush()
@@ -148,6 +148,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.violation('completion missing exact ID or leaked local session ID')
             if payload.get('stream') is not True or payload.get('model') != 'p14-hermes':
                 return self.violation('native SSE/model missing')
+            if payload.get('p14_snapshot_stream') is not True:
+                return self.violation('native snapshot negotiation missing')
             users = [m for m in payload.get('messages', []) if m.get('role') == 'user']
             content = users[-1].get('content', '') if users else ''
             if isinstance(content, list):
@@ -195,7 +197,10 @@ class Handler(BaseHTTPRequestHandler):
         if not completion:
             return self.reply(200, {'message_id': mid, 'conversation_id': cid, 'sync_seq': 0}, cid)
         result = turn['final']
-        chunks = [ {'role': 'assistant'}, {'content': result[:len(result)//2]}, {'content': result[len(result)//2:]} ]
+        chunks = [{'role': 'assistant'},
+                  {'p14_text_snapshot': 'synthetic initial draft:' + text},
+                  {'p14_text_snapshot': 'synthetic rewritten draft:' + text},
+                  {'p14_text_snapshot': result, 'p14_snapshot_final': '1'}]
         wire = ''.join('data: ' + json.dumps({'id': 'final-' + mid, 'object': 'chat.completion.chunk',
             'created': 0, 'model': 'p14-hermes', 'choices': [{'index': 0, 'delta': delta, 'finish_reason': None}]}) + '\n\n' for delta in chunks)
         wire += 'data: ' + json.dumps({'id': 'final-' + mid, 'object': 'chat.completion.chunk', 'created': 0,

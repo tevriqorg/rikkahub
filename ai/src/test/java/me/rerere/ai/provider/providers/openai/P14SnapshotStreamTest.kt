@@ -29,7 +29,7 @@ class P14SnapshotStreamTest {
         assertEquals("已经核实", messages.last().toText())
         snapshot("")
         assertEquals("", messages.last().toText())
-        snapshot("最终答复。")
+        send("""{"id":"live","model":"p14-hermes","choices":[{"delta":{"p14_text_snapshot":"最终答复。","p14_snapshot_final":"1"}}]}""")
         send("""{"id":"final","model":"p14-hermes","choices":[{"delta":{},"finish_reason":"stop"}]}""")
         send("[DONE]")
         assertEquals(2, messages.size)

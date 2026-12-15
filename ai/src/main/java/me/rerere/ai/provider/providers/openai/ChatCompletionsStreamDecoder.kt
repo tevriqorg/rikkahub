@@ -53,7 +53,8 @@ internal class ChatCompletionsStreamDecoder(private val allowP14Snapshots: Boole
                         val snapshot = if (allowP14Snapshots)
                             message["p14_text_snapshot"]?.jsonPrimitiveOrNull?.contentOrNull else null
                         if (snapshot != null) {
-                            addAll(streamState.replaceText(snapshot, responseId))
+                            addAll(streamState.replaceText(snapshot, responseId,
+                                finalSnapshot = message["p14_snapshot_final"]?.jsonPrimitiveOrNull?.contentOrNull == "1"))
                         } else {
                             addAll(streamState.append(parseMessage(messageWithoutTools), responseId))
                         }
@@ -197,12 +198,13 @@ internal class ChatCompletionsStreamDecoder(private val allowP14Snapshots: Boole
         private val openToolIds = linkedSetOf<String>()
         private var lastToolId: String? = null
 
-        fun replaceText(snapshot: String, sourceId: String?): List<StreamChunk> = buildList {
+        fun replaceText(snapshot: String, sourceId: String?, finalSnapshot: Boolean): List<StreamChunk> = buildList {
             addAll(closeReasoning()); addAll(closeImage()); addAll(closeTools())
             val id = textId ?: nextId(sourceId, "text").also {
                 textId = it; add(StreamChunk.TextStart(it))
             }
-            add(StreamChunk.TextDelta(id, snapshot, replace = true))
+            add(StreamChunk.TextDelta(id, snapshot,
+                metadata = buildJsonObject { put("p14_live_snapshot", !finalSnapshot) }, replace = true))
         }
 
         fun append(message: UIMessage, sourceId: String?): List<StreamChunk> = buildList {

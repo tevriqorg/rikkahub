@@ -82,6 +82,11 @@ class P14NativeGenerationInstrumentedTest {
                 try {
                     chat.sendMessage(localId, listOf(UIMessagePart.Text(question)))
                     withTimeout(60_000) {
+                        for (draft in listOf("synthetic initial draft:$question", "synthetic rewritten draft:$question")) {
+                            chat.getConversationFlow(localId).first { conversation ->
+                                conversation.currentMessages.any { it.role == MessageRole.ASSISTANT && it.toText() == draft }
+                            }
+                        }
                         chat.getConversationFlow(localId).first { conversation ->
                             conversation.currentMessages.any { it.role == MessageRole.ASSISTANT && it.toText() == expected }
                         }
@@ -93,6 +98,9 @@ class P14NativeGenerationInstrumentedTest {
                 val projected = chat.getConversationFlow(localId).value.currentMessages
                 assertEquals(1, projected.count { it.role == MessageRole.USER && it.toText() == question })
                 assertEquals(1, projected.count { it.role == MessageRole.ASSISTANT && it.toText() == expected })
+                assertTrue("Provisional snapshots must not survive finalization", projected.none {
+                    it.role == MessageRole.ASSISTANT && it.toText().startsWith("synthetic ") && it.toText().endsWith(question)
+                })
                 val generatedBodies = projected.filter { it.role == MessageRole.ASSISTANT && it.toText().startsWith("deterministic final:") }.map { it.toText() }
                 assertEquals("Replay must not duplicate an earlier device's final", generatedBodies.size, generatedBodies.distinct().size)
                 assertEquals(1, dao.listMessages(serverId).count { it.role == "user" && it.bodyText == question })

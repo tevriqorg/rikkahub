@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.remote.p14
 
+import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -60,6 +61,7 @@ internal fun mergeP14DurableFinals(
     if (ownedUsers.isEmpty()) return existing
 
     val nodes = existing.messageNodes.toMutableList()
+    var changed = false
     val finals = serverMessages.asSequence()
         .filter {
             it.role == "assistant" && it.deliveryState == "SYNCED" &&
@@ -80,16 +82,37 @@ internal fun mergeP14DurableFinals(
         val alreadyRenderedBySse = nodes.subList(anchorIndex + 1, nextUserIndex)
             .any { node ->
                 node.messages.any {
-                    it.role == MessageRole.ASSISTANT && it.toText().trim() == final.bodyText.trim()
+                    it.role == MessageRole.ASSISTANT && it.toText().trim() == final.bodyText.trim() &&
+                        (it.parts.singleOrNull() as? UIMessagePart.Text)?.metadata
+                            ?.get("p14_live_snapshot") != JsonPrimitive(true)
                 }
             }
         if (alreadyRenderedBySse) continue
+        // Only a single unambiguous P14 provisional snapshot may be replaced.
+        // Never edit a user-created branch, a completed message or another turn.
+        val provisional = (anchorIndex + 1 until nextUserIndex).filter { index ->
+            val node = nodes[index]
+            val msg = node.messages.singleOrNull()
+            msg != null && msg.role == MessageRole.ASSISTANT &&
+                (msg.parts.singleOrNull() as? UIMessagePart.Text)?.metadata
+                    ?.get("p14_live_snapshot") == JsonPrimitive(true)
+        }.singleOrNull()
+        if (provisional != null) {
+            val node = nodes[provisional]
+            val old = node.currentMessage
+            nodes[provisional] = node.copy(messages = listOf(old.copy(
+                id = stableId, parts = listOf(UIMessagePart.Text(final.bodyText)),
+            )))
+            changed = true
+            continue
+        }
         nodes.add(nextUserIndex, MessageNode.of(UIMessage(
             id = stableId,
             role = MessageRole.ASSISTANT,
             parts = listOf(UIMessagePart.Text(final.bodyText)),
         )))
+        changed = true
     }
-    return if (nodes.size == existing.messageNodes.size) existing
+    return if (!changed) existing
     else existing.copy(messageNodes = nodes)
 }
