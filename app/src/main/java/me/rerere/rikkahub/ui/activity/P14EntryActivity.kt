@@ -482,16 +482,22 @@ private fun P14EntryScreen(
             return
         }
         if (conversationId == null) {
+            var showLegacyInbox by rememberSaveable { mutableStateOf(false) }
+            var connectionChecked by remember { mutableStateOf(false) }
+            var retryProbe by remember { mutableIntStateOf(0) }
             var r4Connection by remember { mutableStateOf<P14RuntimeConnection?>(null) }
             val r4Lifecycle = LocalLifecycleOwner.current.lifecycle
             LaunchedEffect(r4Lifecycle) {
                 r4Lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    connectionChecked = false
                     r4Connection = withContext(Dispatchers.IO) { P14RuntimeCredentialStore(context).activeConnection() }
+                    retryProbe++
                     kotlinx.coroutines.awaitCancellation()
                 }
             }
             var r4Supported by remember(r4Connection) { mutableStateOf(false) }
-            LaunchedEffect(r4Connection) {
+            LaunchedEffect(r4Connection, retryProbe) {
+                connectionChecked = false
                 r4Supported = withContext(Dispatchers.IO) {
                     r4Connection?.let { connection ->
                         val gate = P14R4CapabilityGate.open(context, connection)
@@ -500,9 +506,10 @@ private fun P14EntryScreen(
                         }
                     } ?: false
                 }
+                connectionChecked = true
             }
             val confirmedR4Connection = r4Connection
-            if (confirmedR4Connection != null && r4Supported) {
+            if (!showLegacyInbox && confirmedR4Connection != null && r4Supported) {
                 P14R4Inbox(
                     connection = confirmedR4Connection,
                     initialBucket = initialBucket,
@@ -523,6 +530,33 @@ private fun P14EntryScreen(
                 )
                 return
             }
+            if (!showLegacyInbox) {
+                Scaffold(
+                    topBar = { },
+                    bottomBar = { P14WorkspaceTabs(aiSelected = false, onInbox = {}, onAi = { P14WorkspaceNavigation.openAi(context) }) },
+                ) { padding ->
+                    Column(
+                        Modifier.fillMaxSize().padding(padding).safeDrawingPadding().padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        Text("P14 Entry", style = MaterialTheme.typography.headlineSmall)
+                        Text("收集箱", style = MaterialTheme.typography.titleLarge)
+                        if (!connectionChecked) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text("正在检查 R4 服务器连接…")
+                        } else {
+                            Text(if (confirmedR4Connection == null) "尚未连接 R4 服务器" else "当前服务器尚未通过 R4 能力验证。")
+                            Text("请连接 R4 测试服务器，并使用一次性配对码。旧记录和凭据不会被删除。")
+                        }
+                        androidx.compose.foundation.text.selection.SelectionContainer { Text("https://tovps.tail813e11.ts.net:28443") }
+                        Button(onClick = { P14WorkspaceNavigation.openConnectionSettings(context) }) { Text("连接 / 配对服务器") }
+                        OutlinedButton(onClick = { retryProbe++ }) { Text("重新检测") }
+                        TextButton(onClick = { showLegacyInbox = true }) { Text("查看旧版本机记录（兼容入口）") }
+                    }
+                }
+                return
+            }
+            androidx.activity.compose.BackHandler { showLegacyInbox = false }
             inboxStateHolder.SaveableStateProvider("p14-inbox") {
                 P14TickTickInboxScreen(
                 rows = inboxRows,
