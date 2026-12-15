@@ -99,7 +99,7 @@ class StreamChunkHandler(private val model: Model? = null) {
                         val text = get(index) as UIMessagePart.Text
                         set(
                             index, text.copy(
-                                text = text.text + chunk.text,
+                                text = if (chunk.replace) chunk.text else text.text + chunk.text,
                                 metadata = chunk.metadata ?: text.metadata,
                             )
                         )
