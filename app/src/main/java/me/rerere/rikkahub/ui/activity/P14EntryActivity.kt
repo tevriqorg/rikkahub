@@ -496,6 +496,8 @@ private fun P14EntryScreen(
                 }
             }
             LaunchedEffect(retryProbe) {
+                // Wait for the first STARTED lifecycle signal; don't issue two bootstrap requests.
+                if (retryProbe == 0) return@LaunchedEffect
                 connectionChecked = false
                 connectionError = null
                 try {
