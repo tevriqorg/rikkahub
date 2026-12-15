@@ -3,6 +3,9 @@ package me.rerere.rikkahub.data.remote.p14
 import android.content.Context
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -22,6 +25,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.uuid.Uuid
 
+private val personalConnectMutex = Mutex()
 internal const val P14_PERSONAL_SERVER = "https://tovps.tail813e11.ts.net:28443"
 internal const val P14_DEVICE_CREDENTIAL_MARKER_PREFIX = "p14-device://"
 internal fun p14DeviceCredentialMarker(providerId: String) = P14_DEVICE_CREDENTIAL_MARKER_PREFIX + providerId
@@ -156,26 +160,38 @@ internal class P14RuntimeAccess(
     }
 
     /** The fixed private tailnet endpoint issues a short-lived bootstrap credential only to the authorized device. */
-    suspend fun connectPersonalR4(): P14RuntimeConnection = withContext(Dispatchers.IO) {
+    suspend fun connectPersonalR4(): P14RuntimeConnection = personalConnectMutex.withLock {
+        // Finish credential persistence even if the launching Activity is recreated.
+        // Only one bootstrap or reconnect can run in the process at a time.
+        withContext(Dispatchers.IO + NonCancellable) { connectPersonalR4Locked() }
+    }
+
+    private suspend fun connectPersonalR4Locked(): P14RuntimeConnection {
         val base = "$P14_PERSONAL_SERVER/v1"
         val safeHttp = http.newBuilder().followRedirects(false).followSslRedirects(false)
             .callTimeout(15, java.util.concurrent.TimeUnit.SECONDS).build()
         val active = store.activeConnection()?.takeIf { it.baseUrl.trimEnd('/') == base }
+            ?: settingsStore.awaitLoaded().providers.filterIsInstance<ProviderSetting.OpenAI>()
+                .filter { it.baseUrl.trimEnd('/') == base && it.models.any { m -> m.modelId == "p14-hermes" } }
+                .firstNotNullOfOrNull { provider ->
+                    store.load(provider.id.toString(), base)?.let { P14RuntimeConnection(base, it, provider.id.toString()) }
+                }
         if (active != null) {
             val gate = P14R4CapabilityGate.open(appContext, active)
             val api = P14R4EntryApi(safeHttp, base, active.bearerToken)
             try {
                 api.probe()
                 check(gate.resolve { }) { "R4 capability persistence failed" }
-                return@withContext active
+                store.markActive(active.providerId, base)
+                return active
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (failure: P14R4HttpFailure) {
                 if (failure.status !in setOf(401,403)) {
-                    if (gate.confirmed() && failure.status >= 500) return@withContext active
+                    if (gate.confirmed() && failure.status >= 500) return active
                     throw failure
                 }
             } catch (failure: java.io.IOException) {
-                if (gate.confirmed()) return@withContext active
+                if (gate.confirmed()) return active
                 throw failure
             }
         }
@@ -188,7 +204,7 @@ internal class P14RuntimeAccess(
             require(result.code.startsWith("p14p1_"))
             result.code
         }
-        pairR4(P14_PERSONAL_SERVER, code)
+        return pairR4(P14_PERSONAL_SERVER, code)
     }
 
     /** Direct R4 onboarding. Setup code is never persisted in provider settings. */
@@ -222,6 +238,7 @@ internal class P14RuntimeAccess(
         require(verified.scope == "DEVICE" && verified.deviceId == deviceId)
         // Persist only the issued device token in the existing Keystore, not the pairing code.
         store.save(pid, base, issued.deviceToken)
+        store.markActive(pid, base)
         val marker = p14DeviceCredentialMarker(pid)
         val ready = provider.copy(apiKey = marker, enabled = true)
         val assistant = settings.assistants.firstOrNull { it.chatModelId == model.id }

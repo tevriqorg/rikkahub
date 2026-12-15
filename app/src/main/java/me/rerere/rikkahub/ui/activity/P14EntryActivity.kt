@@ -491,7 +491,7 @@ private fun P14EntryScreen(
             val r4Lifecycle = LocalLifecycleOwner.current.lifecycle
             LaunchedEffect(r4Lifecycle) {
                 r4Lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                    retryProbe++
+                    if (retryProbe == 0) retryProbe++
                     kotlinx.coroutines.awaitCancellation()
                 }
             }
