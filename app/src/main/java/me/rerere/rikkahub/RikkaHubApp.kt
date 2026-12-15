@@ -47,6 +47,7 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.sync.BackupManager
 import me.rerere.rikkahub.data.remote.p14.P14ProductSyncRuntime
 import me.rerere.rikkahub.data.remote.p14.P14RemoteWork
+import me.rerere.rikkahub.data.remote.p14.P14SystemNotifications
 import me.rerere.rikkahub.data.remote.p14.P14ChatRecovery
 import me.rerere.rikkahub.data.remote.p14.P14ProductDatabase
 import me.rerere.rikkahub.data.remote.p14.P14LocationObservationScheduler
@@ -128,6 +129,7 @@ class RikkaHubApp : Application(), SingletonImageLoader.Factory {
             }.onFailure { Log.e(TAG, "P14 local projection recovery failed", it) }
         }
         P14LocationObservationScheduler.configure(this)
+        P14SystemNotifications.suppressLegacy(this)
         P14RemoteWork.enqueue(this)
         P14ProductSyncRuntime.start(this, p14Http)
 

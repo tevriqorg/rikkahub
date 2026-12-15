@@ -49,6 +49,7 @@ class P14R4EntryInstrumentedTest {
             }
             credentials.save(providerId.toString(), server.url, "synthetic-device")
             credentials.markActive(providerId.toString(), server.url)
+            verifyLegacyNotificationReplayIsSilent(context, settingsStore)
             ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java)).use {
                 waitText("合成记录")
                 compose.onNodeWithText("合成记录").performClick()
@@ -76,6 +77,49 @@ class P14R4EntryInstrumentedTest {
             server.close()
         }
     }
+    private fun verifyLegacyNotificationReplayIsSilent(
+        context: android.content.Context,
+        settings: me.rerere.rikkahub.data.datastore.SettingsStore,
+    ) {
+        val nm = context.getSystemService(android.app.NotificationManager::class.java)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val legacyChannel = "p14_remote_notifications"
+        val otherChannel = "synthetic-r4-unrelated"
+        nm.createNotificationChannel(android.app.NotificationChannel(legacyChannel, "Legacy", android.app.NotificationManager.IMPORTANCE_DEFAULT))
+        nm.createNotificationChannel(android.app.NotificationChannel(otherChannel, "Unrelated", android.app.NotificationManager.IMPORTANCE_LOW))
+        val notificationId = "r4-legacy-replay".hashCode()
+        val otherId = 12345678
+        fun post(channel: String, id: Int) {
+            nm.notify(id, androidx.core.app.NotificationCompat.Builder(context, channel)
+                .setSmallIcon(me.rerere.rikkahub.R.mipmap.ic_launcher_foreground)
+                .setContentTitle("Synthetic").build())
+        }
+        try {
+            post(legacyChannel, notificationId)
+            post(otherChannel, otherId)
+            val repo = me.rerere.rikkahub.data.remote.p14.P14RemoteRepository(context, settings, okhttp3.OkHttpClient())
+            kotlinx.coroutines.runBlocking {
+                repeat(2) {
+                    assertTrue(repo.refreshActive())
+                    assertNotNull(repo.notification("r4-legacy-replay"))
+                }
+            }
+            val deadline = SystemClock.elapsedRealtime() + 3000
+            while (SystemClock.elapsedRealtime() < deadline &&
+                (nm.activeNotifications.any { it.notification.channelId == legacyChannel } ||
+                    nm.activeNotifications.none { it.id == otherId })) Thread.sleep(50)
+            assertFalse("Legacy P14 alerts must not reappear after repeated refresh",
+                nm.activeNotifications.any { it.notification.channelId == legacyChannel })
+            assertTrue("Unrelated app notifications must remain", nm.activeNotifications.any { it.id == otherId })
+        } finally {
+            nm.cancel(notificationId)
+            nm.cancel(otherId)
+        }
+    }
+
     @Test fun actualInboxOpensUnboundEntryAndPreservesConflictDraftAcrossRecreation() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val server = Fixture()
@@ -683,6 +727,8 @@ class P14R4EntryInstrumentedTest {
         }.toString()
         @Synchronized private fun response(method: String, path: String, payload: String, authorization: String?): Pair<Int, String> {
             val route = path.substringBefore('?')
+            if (method == "GET" && route == "/v1/notifications")
+                return 200 to """[{"notification_id":"r4-legacy-replay","producer_id":"fixture","producer_event_id":"fixture-event","title":"Old alert","body":"Old body","severity":"INFO","state":"UNREAD","revision":1,"created_at":"2026-12-12T00:00:00Z","updated_at":"2026-12-12T00:00:00Z"}]"""
             if (method == "GET" && route == "/v1/remote-runtime/session" && resumeOffline) return 503 to "{}"
             if (method == "GET" && route == "/v1/remote-runtime/session" && supportsResume) {
                 resumeReads.incrementAndGet()

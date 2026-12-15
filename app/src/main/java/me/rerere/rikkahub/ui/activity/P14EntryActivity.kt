@@ -158,6 +158,8 @@ private fun P14EntryScreen(
     val context = LocalContext.current
     val r4Profile = rememberP14R4Workspace()
     var conversationId by rememberSaveable { mutableStateOf(initialConversationId) }
+    // Preserve explicit legacy-inbox selection while navigating to and from a record.
+    var showLegacyInbox by rememberSaveable { mutableStateOf(false) }
     // Keep Inbox's saveable search/filter/tab and LazyListState alive while a detail is shown.
     // Without a retained holder, returning from an Entry re-creates the list at its top.
     val inboxStateHolder = rememberSaveableStateHolder()
@@ -482,7 +484,6 @@ private fun P14EntryScreen(
             return
         }
         if (conversationId == null) {
-            var showLegacyInbox by rememberSaveable { mutableStateOf(false) }
             var connectionChecked by remember { mutableStateOf(false) }
             var connectionError by remember { mutableStateOf<String?>(null) }
             var retryProbe by remember { mutableIntStateOf(0) }
