@@ -483,6 +483,11 @@ private fun P14EntryScreen(
         }
         if (conversationId == null) {
             var showLegacyInbox by rememberSaveable { mutableStateOf(false) }
+            var pairingOpen by remember { mutableStateOf(false) }
+            var pairingServer by rememberSaveable { mutableStateOf("https://tovps.tail813e11.ts.net:28443") }
+            var pairingCode by remember { mutableStateOf("") }
+            var pairingBusy by remember { mutableStateOf(false) }
+            var pairingError by remember { mutableStateOf<String?>(null) }
             var connectionChecked by remember { mutableStateOf(false) }
             var retryProbe by remember { mutableIntStateOf(0) }
             var r4Connection by remember { mutableStateOf<P14RuntimeConnection?>(null) }
@@ -549,11 +554,55 @@ private fun P14EntryScreen(
                             Text("请连接 R4 测试服务器，并使用一次性配对码。旧记录和凭据不会被删除。")
                         }
                         androidx.compose.foundation.text.selection.SelectionContainer { Text("https://tovps.tail813e11.ts.net:28443") }
-                        Button(onClick = { P14WorkspaceNavigation.openConnectionSettings(context) }) { Text("连接 / 配对服务器") }
+                        Button(onClick = { pairingOpen = true; pairingError = null },
+                            modifier = Modifier.testTag("p14-pair-open")) { Text("连接 / 配对服务器") }
                         OutlinedButton(onClick = { retryProbe++ }) { Text("重新检测") }
                         TextButton(onClick = { showLegacyInbox = true }) { Text("查看旧版本机记录（兼容入口）") }
                     }
                 }
+                if (pairingOpen) AlertDialog(
+                    onDismissRequest = { if (!pairingBusy) { pairingOpen = false; pairingCode = "" } },
+                    title = { Text("配对 R4 服务器") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            OutlinedTextField(value = pairingServer, onValueChange = { pairingServer = it },
+                                label = { Text("HTTPS 服务器地址") }, singleLine = true, enabled = !pairingBusy,
+                                modifier = Modifier.fillMaxWidth().testTag("p14-pair-server"))
+                            OutlinedTextField(value = pairingCode, onValueChange = { pairingCode = it },
+                                label = { Text("一次性配对码") }, singleLine = true, enabled = !pairingBusy,
+                                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth().testTag("p14-pair-code"))
+                            Text("请开启 Tailscale。配对码仅使用一次，不会保存到普通设置。")
+                            if (pairingBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                            pairingError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                        }
+                    },
+                    confirmButton = {
+                        Button(enabled = !pairingBusy && pairingCode.isNotBlank(), onClick = {
+                            val code = pairingCode.trim()
+                            pairingCode = ""
+                            pairingBusy = true
+                            pairingError = null
+                            scope.launch {
+                                try {
+                                    val access = P14RuntimeAccess(context, settingsStore, OkHttpClient())
+                                    r4Connection = access.pairR4(pairingServer, code)
+                                    retryProbe++
+                                    pairingOpen = false
+                                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                                catch (failure: Exception) {
+                                    pairingError = when (failure) {
+                                        is P14RemoteHttpException -> if (failure.status == 401 || failure.status == 403) "配对码无效、过期或已使用，请获取新码" else "服务器请求失败（HTTP ${failure.status}）"
+                                        is java.io.IOException -> "无法连接服务器，请检查 Tailscale 和 HTTPS 地址"
+                                        else -> "配对或 R4 验证未完成，请检查地址和配对码，或点击重新检测"
+                                    }
+                                    r4Connection = withContext(Dispatchers.IO) { P14RuntimeCredentialStore(context).activeConnection() }
+                                } finally { pairingBusy = false }
+                            }
+                        }, modifier = Modifier.testTag("p14-pair-confirm")) { Text(if (pairingBusy) "配对中…" else "配对") }
+                    },
+                    dismissButton = { TextButton(enabled = !pairingBusy, onClick = { pairingOpen = false; pairingCode = "" }) { Text("取消") } },
+                )
                 return
             }
             androidx.activity.compose.BackHandler { showLegacyInbox = false }
