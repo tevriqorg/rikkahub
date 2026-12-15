@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.remote.p14
 
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -39,6 +41,18 @@ class P14LateFinalReconciliationTest {
         val base=original(nativeUser(),answer)
         assertSame(base,mergeP14DurableFinals(base,listOf(remoteUser,final)))
         assertEquals(answer.id,base.currentMessages.last().id)
+    }
+
+    @Test fun interruptedSnapshotIsReplacedByDurableFinalWithoutDuplicate() {
+        val partial = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(
+            UIMessagePart.Text("partial draft", buildJsonObject { put("p14_live_snapshot", true) })
+        ))
+        val base = original(nativeUser(), partial)
+        val result = mergeP14DurableFinals(base, listOf(remoteUser, final))
+        assertEquals(2, result.currentMessages.size)
+        assertEquals("Canonical answer", result.currentMessages.last().toText())
+        assertEquals(p14ServerAssistantUuid(final.messageId), result.currentMessages.last().id)
+        assertSame(result, mergeP14DurableFinals(result, listOf(remoteUser, final)))
     }
 
     @Test fun transportProgressIsNotASyntheticAnswer() {

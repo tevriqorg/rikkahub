@@ -27,7 +27,7 @@ import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
 import kotlin.time.Clock
 
-internal class ChatCompletionsStreamDecoder : StreamChunkDecoder {
+internal class ChatCompletionsStreamDecoder(private val allowP14Snapshots: Boolean = false) : StreamChunkDecoder {
     private val streamState = ChatCompletionsStreamState()
     private val toolIdsByIndex = mutableMapOf<Int, String>()
     private val reasoningDetailsByIndex = linkedMapOf<Int, JsonObject>()
@@ -50,7 +50,14 @@ internal class ChatCompletionsStreamDecoder : StreamChunkDecoder {
                 payload["choices"]?.jsonArrayOrNull?.firstOrNull()?.jsonObjectOrNull?.let { choice ->
                     (choice["delta"]?.jsonObjectOrNull ?: choice["message"]?.jsonObjectOrNull)?.let { message ->
                         val messageWithoutTools = JsonObject(message.filterKeys { it != "tool_calls" })
-                        addAll(streamState.append(parseMessage(messageWithoutTools), responseId))
+                        val snapshot = if (allowP14Snapshots)
+                            message["p14_text_snapshot"]?.jsonPrimitiveOrNull?.contentOrNull else null
+                        if (snapshot != null) {
+                            addAll(streamState.replaceText(snapshot, responseId,
+                                finalSnapshot = message["p14_snapshot_final"]?.jsonPrimitiveOrNull?.contentOrNull == "1"))
+                        } else {
+                            addAll(streamState.append(parseMessage(messageWithoutTools), responseId))
+                        }
 
                         message["tool_calls"]?.jsonArrayOrNull?.forEachIndexed { fallbackIndex, element ->
                             val toolCall = element.jsonObjectOrNull ?: return@forEachIndexed
@@ -190,6 +197,15 @@ internal class ChatCompletionsStreamDecoder : StreamChunkDecoder {
         private var imageId: String? = null
         private val openToolIds = linkedSetOf<String>()
         private var lastToolId: String? = null
+
+        fun replaceText(snapshot: String, sourceId: String?, finalSnapshot: Boolean): List<StreamChunk> = buildList {
+            addAll(closeReasoning()); addAll(closeImage()); addAll(closeTools())
+            val id = textId ?: nextId(sourceId, "text").also {
+                textId = it; add(StreamChunk.TextStart(it))
+            }
+            add(StreamChunk.TextDelta(id, snapshot,
+                metadata = buildJsonObject { put("p14_live_snapshot", !finalSnapshot) }, replace = true))
+        }
 
         fun append(message: UIMessage, sourceId: String?): List<StreamChunk> = buildList {
             message.parts.forEach { part ->

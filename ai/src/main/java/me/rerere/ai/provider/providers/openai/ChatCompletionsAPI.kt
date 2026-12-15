@@ -178,7 +178,7 @@ class ChatCompletionsAPI(
         // just for debugging response body
         // println(client.newCall(request).await().body?.string())
 
-        val decoder = ChatCompletionsStreamDecoder()
+        val decoder = ChatCompletionsStreamDecoder(allowP14Snapshots = params.model.modelId == "p14-hermes")
 
         fun sendChunks(chunks: Iterable<StreamChunk>) {
             chunks.forEach { chunk ->
@@ -244,6 +244,7 @@ class ChatCompletionsAPI(
         return buildJsonObject {
             put("model", params.model.modelId)
             if (params.model.modelId == "p14-hermes") {
+                if (stream) put("p14_snapshot_stream", true)
                 messages.lastOrNull { it.role == MessageRole.USER }?.let { userMessage ->
                     put("p14_message_id", userMessage.id.toString())
                     val reply = userMessage.parts.asSequence()

@@ -27,6 +27,7 @@ sealed class StreamChunk {
         val id: String,
         val text: String,
         val metadata: JsonObject? = null,
+        val replace: Boolean = false,
     ) : StreamChunk()
 
     @Serializable

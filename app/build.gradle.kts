@@ -26,7 +26,7 @@ android {
         applicationId = "me.rerere.rikkahub"
         minSdk = 26
         targetSdk = 37
-        versionCode = 199
+        versionCode = 200
         versionName = buildString {
             append("4.0.0-r4-test.5")
             val explicitSuffix = providers.environmentVariable("P14_BUILD_SUFFIX").orNull?.trim()?.takeIf { it.isNotEmpty() }

@@ -75,6 +75,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantRuntimeMode
 import me.rerere.rikkahub.data.remote.p14.P14EffectiveManifest
@@ -502,7 +503,10 @@ private fun ChatPageContent(
                 state = chatListState,
                 loading = loadingJob != null,
                 processingStatus = processingStatus,
-                remoteActivityStatusLines = remoteActivityStatusLines,
+                remoteActivityStatusLines = remoteActivityStatusLines.ifEmpty {
+                    if (loadingJob != null && setting.getChatModelOf(conversation)?.modelId == "p14-hermes")
+                        listOf("AI 正在处理，等待回复…") else emptyList()
+                },
                 previewMode = previewMode,
                 settings = setting,
                 hazeState = hazeState,
