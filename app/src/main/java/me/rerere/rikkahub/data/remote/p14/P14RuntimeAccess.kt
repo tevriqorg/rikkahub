@@ -169,18 +169,13 @@ internal class P14RuntimeAccess(
     private suspend fun connectPersonalR4Locked(): P14RuntimeConnection {
         // Only the isolated instrumentation build can consume a pre-paired loopback fixture.
         // The distributed APK has this compile-time flag disabled.
-        if (me.rerere.rikkahub.BuildConfig.P14_SYNTHETIC_UI_TEST) {
-            val fixture = store.activeConnection()
-            if (fixture != null && fixture.baseUrl.startsWith("http://127.0.0.1:")) {
-                val api = P14R4EntryApi(http, fixture.baseUrl, fixture.bearerToken)
-                check(P14R4CapabilityGate.open(appContext, fixture).resolve { api.probe() })
-                return fixture
-            }
-        }
-        val base = "$P14_PERSONAL_SERVER/v1"
+        val stored = store.activeConnection()
+        val fixture = me.rerere.rikkahub.BuildConfig.P14_SYNTHETIC_UI_TEST &&
+            stored?.baseUrl?.startsWith("http://127.0.0.1:") == true
+        val base = if (fixture) requireNotNull(stored).baseUrl else "$P14_PERSONAL_SERVER/v1"
         val safeHttp = http.newBuilder().followRedirects(false).followSslRedirects(false)
             .callTimeout(15, java.util.concurrent.TimeUnit.SECONDS).build()
-        val active = store.activeConnection()?.takeIf { it.baseUrl.trimEnd('/') == base }
+        val active = stored?.takeIf { it.baseUrl.trimEnd('/') == base }
             ?: settingsStore.awaitLoaded().providers.filterIsInstance<ProviderSetting.OpenAI>()
                 .filter { it.baseUrl.trimEnd('/') == base && it.models.any { m -> m.modelId == "p14-hermes" } }
                 .firstNotNullOfOrNull { provider ->
@@ -196,7 +191,7 @@ internal class P14RuntimeAccess(
                 return active
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (failure: P14R4HttpFailure) {
-                if (failure.status !in setOf(401,403)) {
+                if (fixture || failure.status !in setOf(401,403)) {
                     if (gate.confirmed() && failure.status >= 500) return active
                     throw failure
                 }

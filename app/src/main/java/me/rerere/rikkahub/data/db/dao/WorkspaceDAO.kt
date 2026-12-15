@@ -9,16 +9,16 @@ import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 
 @Dao
 interface WorkspaceDAO {
-    @Query("SELECT * FROM workspaces ORDER BY updated_at DESC")
+    @Query("SELECT * FROM workspaces WHERE type = 'LOCAL' ORDER BY updated_at DESC")
     fun listFlow(): Flow<List<WorkspaceEntity>>
 
-    @Query("SELECT * FROM workspaces WHERE id = :id")
+    @Query("SELECT * FROM workspaces WHERE type = 'LOCAL' AND id = :id")
     suspend fun getById(id: String): WorkspaceEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(workspace: WorkspaceEntity)
 
-    @Query("SELECT * FROM workspaces")
+    @Query("SELECT * FROM workspaces WHERE type = 'LOCAL'")
     suspend fun getAll(): List<WorkspaceEntity>
 
     @Query("UPDATE workspaces SET shell_status = :shellStatus, updated_at = :updatedAt WHERE id = :id")
