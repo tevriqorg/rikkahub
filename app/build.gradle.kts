@@ -35,6 +35,7 @@ android {
         }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("boolean", "P14_SYNTHETIC_UI_TEST", (providers.environmentVariable("P14_SYNTHETIC_UI_TEST").orNull == "true").toString())
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

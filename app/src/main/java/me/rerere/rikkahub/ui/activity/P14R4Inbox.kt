@@ -73,6 +73,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.data.remote.p14.P14CaptureDraftStore
+import me.rerere.rikkahub.data.remote.p14.P14ChatOpenFailure
+import me.rerere.rikkahub.data.remote.p14.P14R4HttpFailure
 import me.rerere.rikkahub.data.remote.p14.P14ProfileStore
 import me.rerere.rikkahub.data.remote.p14.P14R4Attachment
 import me.rerere.rikkahub.data.remote.p14.P14R4BatchAction

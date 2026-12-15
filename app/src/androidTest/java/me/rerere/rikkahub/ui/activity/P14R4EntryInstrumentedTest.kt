@@ -30,6 +30,52 @@ import kotlin.concurrent.thread
 @RunWith(AndroidJUnit4::class)
 class P14R4EntryInstrumentedTest {
     @get:Rule val compose = createEmptyComposeRule()
+    @Test fun actualStartAndContinueAiButtonsOpenSameNativeChat() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = Fixture(supportsResume = true, supportsEntryChat = true)
+        val settingsStore = org.koin.core.context.GlobalContext.get().get<me.rerere.rikkahub.data.datastore.SettingsStore>()
+        val credentials = P14RuntimeCredentialStore(context)
+        val providerId = kotlin.uuid.Uuid.random()
+        val model = me.rerere.ai.provider.Model(modelId = "p14-hermes", displayName = "Synthetic Hermes")
+        val original = kotlinx.coroutines.runBlocking { settingsStore.awaitLoaded() }
+        val assistant = original.assistants.first { it.id == original.assistantId }.copy(chatModelId = model.id)
+        try {
+            kotlinx.coroutines.runBlocking {
+                settingsStore.update { settings ->
+                    settings.copy(providers = listOf(me.rerere.ai.provider.ProviderSetting.OpenAI(
+                        id = providerId, models = listOf(model), baseUrl = server.url, apiKey = "synthetic-device")),
+                        assistants = settings.assistants.map { if (it.id == assistant.id) assistant else it })
+                }
+            }
+            credentials.save(providerId.toString(), server.url, "synthetic-device")
+            credentials.markActive(providerId.toString(), server.url)
+            ActivityScenario.launch<P14EntryActivity>(Intent(context, P14EntryActivity::class.java)).use {
+                waitText("合成记录")
+                compose.onNodeWithText("合成记录").performClick()
+                compose.onNodeWithText("开始和 AI 聊").performClick()
+                val bubble = hasTestTag("native-chat-message") and hasAnyDescendant(hasText("合成会话回复"))
+                compose.waitUntil(30_000) {
+                    compose.onAllNodes(bubble, useUnmergedTree = true).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                }
+                compose.onNode(bubble, useUnmergedTree = true).assertIsDisplayed()
+                assertEquals(1, server.conversationCreates.size)
+                assertTrue(server.resumeReads.get() >= 1)
+                pressSystemBack()
+                waitText("继续和 AI 聊")
+                compose.onNodeWithText("继续和 AI 聊").performClick()
+                compose.waitUntil(30_000) {
+                    compose.onAllNodes(bubble, useUnmergedTree = true).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                }
+                compose.onNode(bubble, useUnmergedTree = true).assertIsDisplayed()
+                assertEquals(1, server.conversationCreates.size)
+                assertTrue(server.resumeReads.get() >= 2)
+            }
+        } finally {
+            kotlinx.coroutines.runBlocking { settingsStore.update { original } }
+            credentials.clear(providerId.toString())
+            server.close()
+        }
+    }
     @Test fun actualInboxOpensUnboundEntryAndPreservesConflictDraftAcrossRecreation() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val server = Fixture()
@@ -596,6 +642,7 @@ class P14R4EntryInstrumentedTest {
         private val withRemoteHistory: Boolean = false,
         private val withGuardedTags: Boolean = false,
         private val supportsResume: Boolean = false,
+        private val supportsEntryChat: Boolean = false,
     ) : AutoCloseable {
         private val socket = ServerSocket(0, 20, java.net.InetAddress.getByName("127.0.0.1"))
         val url = "http://127.0.0.1:${socket.localPort}/v1"
@@ -605,6 +652,8 @@ class P14R4EntryInstrumentedTest {
         val remoteHistoryWrites = CopyOnWriteArrayList<String>()
         val historyMediaReads = CopyOnWriteArrayList<String>()
         val replayReads = java.util.concurrent.atomic.AtomicInteger(0)
+        val resumeReads = java.util.concurrent.atomic.AtomicInteger(0)
+        @Volatile private var entryBound = false
         val tagWrites = CopyOnWriteArrayList<JsonObject>()
         val legacyTagWrites = CopyOnWriteArrayList<String>()
         @Volatile var resumeOffline = false
@@ -623,7 +672,7 @@ class P14R4EntryInstrumentedTest {
         init { thread(isDaemon = true) { while (open) try { val client = socket.accept(); thread(isDaemon = true) { client.use(::handle) } } catch (_: Exception) { } } }
         private fun entry() = buildJsonObject {
             put("entry_id", "synthetic-unbound"); put("title", title); put("body_text", body)
-            put("updated_at", version); put("conversation_id", JsonNull)
+            put("updated_at", version); put("conversation_id", if (entryBound) JsonPrimitive("entry-chat") else JsonNull)
             put("due_at", dueAt?.let(::JsonPrimitive) ?: JsonNull)
             put("completed", completed); put("pinned", pinned); put("archived", archived); put("trashed", trashed)
             put("tags", if (withGuardedTags) JsonArray(
@@ -635,8 +684,13 @@ class P14R4EntryInstrumentedTest {
         @Synchronized private fun response(method: String, path: String, payload: String, authorization: String?): Pair<Int, String> {
             val route = path.substringBefore('?')
             if (method == "GET" && route == "/v1/remote-runtime/session" && resumeOffline) return 503 to "{}"
-            if (method == "GET" && route == "/v1/remote-runtime/session" && supportsResume)
+            if (method == "GET" && route == "/v1/remote-runtime/session" && supportsResume) {
+                resumeReads.incrementAndGet()
+                if (supportsEntryChat && entryBound) return 200 to """{"conversation_id":"entry-chat","entry_id":"synthetic-unbound"}"""
                 return 200 to """{"conversation_id":"free-remote","entry_id":null}"""
+            }
+            if (method == "GET" && route == "/v1/conversations/entry-chat/messages" && supportsEntryChat)
+                return 200 to """{"conversation_id":"entry-chat","entry_id":"synthetic-unbound","title":"合成记录","items":[{"message_id":"entry-chat-response","conversation_id":"entry-chat","role":"assistant","body_text":"合成会话回复","tombstone":false,"attachments":[]}],"has_more":false,"next_offset":1}"""
             if (route == "/v1/entries/synthetic-unbound/tags") {
                 if (method == "PUT") legacyTagWrites.add(route)
                 if (method != "PATCH" || !withGuardedTags) return 405 to "{}"
@@ -671,6 +725,10 @@ class P14R4EntryInstrumentedTest {
             if (method == "POST" && path == "/v1/conversations") {
                 val create = Json.parseToJsonElement(payload).jsonObject
                 conversationCreates.add(create)
+                if (supportsEntryChat && create["entry_id"]?.jsonPrimitive?.contentOrNull == "synthetic-unbound") {
+                    entryBound = true
+                    return 200 to """{"conversation_id":"entry-chat","entry_id":"synthetic-unbound"}"""
+                }
                 return 200 to buildJsonObject { put("conversation_id", create["conversation_id"]!!); put("entry_id", JsonNull) }.toString()
             }
             if (method == "GET" && path.substringBefore('?') == "/v1/entries" && r4Failure != null) return r4Failure to "{}"

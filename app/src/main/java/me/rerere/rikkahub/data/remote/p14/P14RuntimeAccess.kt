@@ -167,6 +167,16 @@ internal class P14RuntimeAccess(
     }
 
     private suspend fun connectPersonalR4Locked(): P14RuntimeConnection {
+        // Only the isolated instrumentation build can consume a pre-paired loopback fixture.
+        // The distributed APK has this compile-time flag disabled.
+        if (me.rerere.rikkahub.BuildConfig.P14_SYNTHETIC_UI_TEST) {
+            val fixture = store.activeConnection()
+            if (fixture != null && fixture.baseUrl.startsWith("http://127.0.0.1:")) {
+                val api = P14R4EntryApi(http, fixture.baseUrl, fixture.bearerToken)
+                check(P14R4CapabilityGate.open(appContext, fixture).resolve { api.probe() })
+                return fixture
+            }
+        }
         val base = "$P14_PERSONAL_SERVER/v1"
         val safeHttp = http.newBuilder().followRedirects(false).followSslRedirects(false)
             .callTimeout(15, java.util.concurrent.TimeUnit.SECONDS).build()
