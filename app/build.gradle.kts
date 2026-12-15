@@ -26,9 +26,9 @@ android {
         applicationId = "me.rerere.rikkahub"
         minSdk = 26
         targetSdk = 37
-        versionCode = 196
+        versionCode = 197
         versionName = buildString {
-            append("4.0.0-r4-test.2")
+            append("4.0.0-r4-test.3")
             val explicitSuffix = providers.environmentVariable("P14_BUILD_SUFFIX").orNull?.trim()?.takeIf { it.isNotEmpty() }
             val ciSuffix = providers.environmentVariable("GITHUB_SHA").orNull?.trim()?.takeIf { it.isNotEmpty() }?.take(8)?.let { "p14-$it" }
             (explicitSuffix ?: ciSuffix)?.let { append("-").append(it) }

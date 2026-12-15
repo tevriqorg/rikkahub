@@ -22,6 +22,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.uuid.Uuid
 
+internal const val P14_PERSONAL_SERVER = "https://tovps.tail813e11.ts.net:28443"
 internal const val P14_DEVICE_CREDENTIAL_MARKER_PREFIX = "p14-device://"
 internal fun p14DeviceCredentialMarker(providerId: String) = P14_DEVICE_CREDENTIAL_MARKER_PREFIX + providerId
 internal fun p14DeviceCredentialProviderId(value: String): String? =
@@ -88,6 +89,7 @@ internal class P14RuntimeCredentialStore(context: Context) {
     companion object { private const val KEY_ALIAS="rikkahub-p14-device-token-v1"; private const val TRANSFORMATION="AES/GCM/NoPadding" }
 }
 
+@Serializable private data class PersonalConnectIssued(@SerialName("pairing_code") val code: String)
 @Serializable private data class DeviceSession(val scope:String, @SerialName("device_id") val deviceId:String?=null)
 @Serializable private data class DeviceIssued(@SerialName("device_id") val deviceId:String, @SerialName("device_token") val deviceToken:String, val active:Boolean)
 @Serializable private data class IssueCommand(@SerialName("expected_revision") val expectedRevision:Int?=null)
@@ -151,6 +153,42 @@ internal class P14RuntimeAccess(
             })
         }
         return provider.copy(apiKey=token)
+    }
+
+    /** The fixed private tailnet endpoint issues a short-lived bootstrap credential only to the authorized device. */
+    suspend fun connectPersonalR4(): P14RuntimeConnection = withContext(Dispatchers.IO) {
+        val base = "$P14_PERSONAL_SERVER/v1"
+        val safeHttp = http.newBuilder().followRedirects(false).followSslRedirects(false)
+            .callTimeout(15, java.util.concurrent.TimeUnit.SECONDS).build()
+        val active = store.activeConnection()?.takeIf { it.baseUrl.trimEnd('/') == base }
+        if (active != null) {
+            val gate = P14R4CapabilityGate.open(appContext, active)
+            val api = P14R4EntryApi(safeHttp, base, active.bearerToken)
+            try {
+                api.probe()
+                check(gate.resolve { }) { "R4 capability persistence failed" }
+                return@withContext active
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (failure: P14R4HttpFailure) {
+                if (failure.status !in setOf(401,403)) {
+                    if (gate.confirmed() && failure.status >= 500) return@withContext active
+                    throw failure
+                }
+            } catch (failure: java.io.IOException) {
+                if (gate.confirmed()) return@withContext active
+                throw failure
+            }
+        }
+        val request = Request.Builder().url("$base/personal-connect")
+            .header("X-P14-Personal-Connect", "1")
+            .post("{}".toRequestBody(JSON)).build()
+        val code = safeHttp.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw P14RemoteHttpException(response.code, "personal connection rejected")
+            val result = json.decodeFromString<PersonalConnectIssued>(response.body?.string().orEmpty())
+            require(result.code.startsWith("p14p1_"))
+            result.code
+        }
+        pairR4(P14_PERSONAL_SERVER, code)
     }
 
     /** Direct R4 onboarding. Setup code is never persisted in provider settings. */
